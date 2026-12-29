@@ -7,6 +7,21 @@ lookups check identities and verify writes.
 
 ## Start with a preview
 
+Deploy `Sync-ClearPass.ps1` and the whole `Modules` directory together. The
+script reloads all eight modules on each invocation, including when the same
+PowerShell session stays open during an update. Check the deployment offline
+before starting a full run.
+
+```powershell
+.\Sync-ClearPass.ps1 -CheckModules
+```
+
+Confirm the displayed folder is your intended deployment and look for
+`AdapterPlanner=True` and `AdapterReport=True`. These checks confirm the
+loaded planner and report support adapter cleanup. They do not check API
+access. This command exits before reading credentials, starting GAM,
+contacting services or creating logs or state files.
+
 Run from this directory in Windows PowerShell 5.1 under the account configured
 for GAM 7. The default run contacts live inventory services and writes local
 logs. It leaves ClearPass endpoints and membership history unchanged.
@@ -169,6 +184,10 @@ failed source never proves absence. Other verified active updates may continue.
 - The default `-LogDirectory` is `C:\bats\logs\ClearPassSync`. Each run writes
   a timestamped log. `-ExportCsv` adds an endpoint report. `-FullLog` includes
   unchanged records. Protect reports and apply local retention rules.
+- The log starts with the loaded module directory and PowerShell version.
+  Look for `Review reason` totals at the end. A `Review` entry leaves the
+  endpoint unchanged. Only `WouldMarkUnknown` previews a transition to
+  Unknown. An apply recalculates the plan from current inventory.
 - The log summarizes ChromeOS decisions by `GoogleStatus`. In the log and CSV,
   `SharedReportedMac` includes overlaps with historical adapters, while
   `SharedMacReview` flags current claims that require review. A serial with

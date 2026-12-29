@@ -148,6 +148,22 @@ try {
     foreach ($key in 'MOSYLE_EMAIL','MOSYLE_PASSWORD','MOSYLE_ACCESS_TOKEN','ACTION1_CLIENT_ID','ACTION1_CLIENT_SECRET','ACTION1_ORG_ID','ACTION1_BASE_URL','CLEARPASS_CLIENT_ID','CLEARPASS_CLIENT_SECRET','CLEARPASS_BASE_URL','CLEARPASS_ACCESS_TOKEN') {
         [Environment]::SetEnvironmentVariable($key,$null,'Process')
     }
+    Reset-Lab
+    $moduleCheck=@(& $subject -CheckModules -LogDirectory $logs -StateDirectory $stateDir)
+    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True' -and $moduleCheck -match 'Inventory\.psm1$' -and
+        !$SyncLab.calls.Count -and !(Test-Path $logs) -and !(Test-Path $stateDir)) 'Module checks must finish before settings, logging and network access'
+    # Replace the files after a successful import. A cached module would mask the
+    # incompatible deployment, and a second cached import would hide the repair.
+    foreach ($component in 'Inventory','Logging') {
+        $path=Join-Path $tmp "Modules/$component.psm1"
+        $stub=if ($component -eq 'Inventory') { 'function New-SyncPlan {}' } else { 'function Add-SyncResult($Run) {}' }
+        Set-Content -LiteralPath $path -Value $stub -Encoding UTF8
+        Invoke-Lab @{Apply=$true} 'Incompatible matching or reporting modules'
+        Assert-Test (!$SyncLab.calls.Count -and !(Test-Path $stateDir)) 'Mismatched modules must stop before any service calls'
+        Copy-Item -LiteralPath (Join-Path $root "Modules/$component.psm1") -Destination $path -Force
+        $null=& $subject -CheckModules
+    }
+    Write-Host 'PASS offline module check, same-session reload and mismatched deployment protection'
     @'
 @{
     ClearPassClientId='test-client'
@@ -199,6 +215,12 @@ try {
         Invoke-Lab @{Apply=$true;Serial='A100';CreateMissing=$true}
         Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Conflicting serial') "Ignored conflicting $serialKey"
     }
+    Reset-Lab
+    $SyncLab.cp['1'].mac_address='00:11:22:33:44:04'
+    $SyncLab.cp['3'].mac_address='00:11:22:33:44:01'
+    Invoke-Lab
+    Assert-Test ($TestOutput -match 'Review reason \| Count=2 \| Conflicting serial, source ID or MAC' -and
+        $TestOutput -notmatch 'Review reason [^\r\n]*ClearPass ID') 'Aggregate review reasons without embedding individual endpoint IDs'
     Reset-Lab
     $SyncLab.google[0].macAddress='001122334401'
     Invoke-Lab @{Apply=$true;CreateMissing=$true}

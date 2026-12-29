@@ -21,6 +21,9 @@ sequence from the combined sync.
 - Default to preview. Only `-Apply` permits writes, and new endpoints also need
   `-CreateMissing`. Respect the global write cap. Partial runs must be visible
   in the log and return a failure to the calling scheduler.
+- Reload repository modules in dependency order on each invocation. Keep
+  `-CheckModules` offline and independent of credentials, GAM, logs and state.
+  Preserve the loaded module path and review reason totals in run logs.
 - Run the offline suite with `.\Tests\Test-Sync.ps1` after changes. Extend it for
   new decision paths. Use only synthetic fixtures for tests. A live preview
   also reads the secrets file and is covered by the consent rule below.

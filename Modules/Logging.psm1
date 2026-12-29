@@ -55,6 +55,16 @@ function Complete-SyncLog($Run, $ExportCsv) {
     foreach ($group in ($Run.Results | Group-Object Action | Sort-Object Name)) {
         Write-SyncLog $Run "$($group.Name)=$($group.Count)"
     }
+    # Keep individual endpoint IDs in the detailed rows, not in the totals.
+    $reviews=@{}
+    foreach ($row in $Run.Results) {
+        if ($row.Action -ne 'Review') { continue }
+        $reason=$row.Reason -replace ' on ClearPass ID [0-9]+$','' -replace '^Multiple ClearPass endpoints: .*','Multiple ClearPass endpoints'
+        $reviews[$reason]++
+    }
+    foreach ($entry in ($reviews.GetEnumerator() | Sort-Object Value -Descending)) {
+        Write-SyncLog $Run "Review reason | Count=$($entry.Value) | $($entry.Key)"
+    }
     $secondaries=@($Run.Results | Where-Object { $_.AdapterRole -eq 'Secondary' })
     if ($secondaries.Count) {
         $planned=@($secondaries | Where-Object { $_.Action -eq 'WouldMarkUnknown' }).Count

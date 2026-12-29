@@ -9,6 +9,9 @@
     .\Sync-ClearPass.ps1 -FullLog -ExportCsv
 .EXAMPLE
     .\Sync-ClearPass.ps1 -Source Mosyle,Action1 -Serial ABC123
+.EXAMPLE
+    .\Sync-ClearPass.ps1 -CheckModules
+    Reload local modules and check the planner and reporting features offline.
 #>
 [CmdletBinding()]
 param(
@@ -18,6 +21,7 @@ param(
     [switch]$CreateMissing,
     [switch]$FullLog,
     [switch]$ExportCsv,
+    [switch]$CheckModules,
     [switch]$LegacyAttributesOnly,
     [ValidateRange(1,100000)][int]$MaxPatches=10,
     [ValidateRange(0,365)][int]$MissingGraceDays=3,
@@ -32,9 +36,23 @@ param(
     [string]$StateDirectory=(Join-Path $PSScriptRoot '.sync-state')
 )
 $ErrorActionPreference='Stop'
-foreach ($module in 'Logging','Device','Mosyle','Action1','ChromeOS','Inventory','ClearPass') {
-    Import-Module (Join-Path $PSScriptRoot "Modules/$module.psm1") -Scope Local -ErrorAction Stop
+# A reused PowerShell session can keep modules from the previous deployment.
+# Reload dependencies before the modules that import them, including Transport.
+$loadedModules=[ordered]@{}
+foreach ($module in 'Logging','Device','Transport','Mosyle','Action1','ChromeOS','Inventory','ClearPass') {
+    $loadedModules[$module]=Import-Module (Join-Path $PSScriptRoot "Modules/$module.psm1") -Scope Local -Force -PassThru -ErrorAction Stop
 }
+$adapterPlanner=& $loadedModules.Inventory { Test-Path -LiteralPath 'Function:\Resolve-AdapterGroup' }
+$adapterReport=$loadedModules.Logging.ExportedFunctions['Add-SyncResult'].Parameters.ContainsKey('PrimaryEndpointId')
+$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
+if ($CheckModules) {
+    Write-Output $moduleSummary
+    foreach ($loaded in $loadedModules.Values) { Write-Output "$($loaded.Name) | $($loaded.Path)" }
+}
+if (!$adapterPlanner -or !$adapterReport) {
+    throw "Incompatible matching or reporting modules. Update the entire Modules folder beside this script. $moduleSummary"
+}
+if ($CheckModules) { return }
 
 function Read-SyncSettings {
     $path=Join-Path $PSScriptRoot 'secrets.psd1'
@@ -104,6 +122,7 @@ try {
     }
     Write-SyncLog $run "$($run.Mode) | Sources=$($requested -join ',') | Serial=$filter | MaxPatches=$MaxPatches | CreateMissing=$CreateMissing"
     Write-SyncLog $run "Run log $($run.LogFile)"
+    Write-SyncLog $run $moduleSummary
     $stage='loading settings'
     $config=Read-SyncSettings
     $collected=@{}
