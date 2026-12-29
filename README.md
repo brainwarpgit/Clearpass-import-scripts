@@ -81,16 +81,65 @@ using an environment override.
   Action1 order. Provider attributes retain their independent values. Use
   `-LegacyAttributesOnly` to omit the common fields if the dictionary is not
   ready. Missing descriptive values do not erase stored attributes.
-- A unique serial match updates the existing ID even when its MAC changes.
+- A unique serial match updates the existing ID even when its MAC changes
+  or identified devices share an adapter. The primary MAC stays in place.
   Wi-Fi and Ethernet are inventory attributes. A unique uncontested MAC can
   supply a missing serial on an existing endpoint. New devices need a valid
   source MAC, visible ClearPass serial attributes, and a confirmed MAC lookup
-  404. One primary endpoint is created. Duplicate primary candidates, disabled
-  records, shared MACs and conflicting identities go to review.
+  404. One primary endpoint is created. Shared MACs cannot establish a new
+  identity. Incomplete identities and contradictory serials still block changes.
 - A verified active source keeps a device Known. If all owners explicitly
   report inactivity, the full sync can mark the endpoint Unknown immediately.
   Unrelated records remain untouched. The script never deletes endpoints or
   automatically consolidates ambiguous legacy duplicates.
+
+### Duplicate inventory serials
+
+The sync trims serials and compares them without regard to case. If a serial
+occurs more than once within any selected inventory, the entire group is
+skipped, even when MACs and endpoint IDs match. No record in the group is created,
+updated or marked Unknown. Existing Known endpoints stay Known. Multiple
+serial attributes on the same endpoint count once when they agree.
+
+For a serial reported once by each of several sources, every pair must share
+a current MAC exclusive to that serial or have both provider IDs verified on one serial-matched
+ClearPass endpoint. All other conflict checks still apply. Use an all-source
+preview to check for collisions across all three inventories.
+
+Filter the CSV for `DuplicateSerial=True`. Each affected inventory row shows
+its source, device name when available, `SourceId`, serial and reason. The log
+lists the matching ClearPass IDs and totals for duplicate groups and skipped
+inventory rows. A corrected serial is reconsidered on the next scan. If its
+MAC or provider ID still points to an endpoint with a different stored serial,
+the sync holds the conflict for review. Verify that mapping before correcting
+the ClearPass record. No device names or serials are permanently excluded.
+
+### Multiple ClearPass endpoints for one device
+
+Run a full preview with `-FullLog -ExportCsv` to see adapter cleanup decisions.
+Source or serial filters, incomplete inventories, a failed provider and the
+inventory drop safeguard all suspend this cleanup.
+
+1. Every ClearPass record must have the same serial across all populated
+   serial fields. Each must also match a provider device ID or an uncontested
+   current adapter from that inventory. Action1 report and detail data alone
+   cannot prove adapter ownership. Conflicting IDs, a shared endpoint MAC,
+   unverified ownership or a manually disabled record hold the whole group.
+2. For an active device, select a current adapter before an older one. Among
+   equally current records, prefer an existing Known endpoint, then a clearly
+   identified Wi-Fi adapter. If there is still a tie, skip the group.
+3. Keep the primary endpoint's MAC, apply the device's inventory attributes
+   and verify that it is Known. Before each secondary status change, re-read
+   both records. A changed record, failed verification or exhausted write
+   limit prevents that cleanup. Only the secondary's status changes to
+   Unknown. ClearPass handles scheduled deletion. If all owners explicitly
+   report inactivity, each verified endpoint follows the normal inactive rules.
+
+Filter the CSV for `AdapterRole=Secondary` and `Action=WouldMarkUnknown`.
+`EndpointId` identifies the proposed cleanup target and `PrimaryEndpointId`
+identifies the retained endpoint. A separate secondary adapter summary in
+the log distinguishes cleanup from inactive devices. An additional MAC-only
+record without a confirmed serial is left unchanged.
 
 ### Absence and failure handling
 
@@ -115,7 +164,8 @@ failed source never proves absence. Other verified active updates may continue.
 - Preview all proposed changes regardless of the write limit. `-Apply` permits
   updates. Add `-CreateMissing` to include new devices. The shared
   `-MaxPatches` default is 10 write attempts. Inactive decisions run first,
-  then Known promotions, creations and routine updates.
+  then Known promotions and adapter groups, creations and routine updates.
+  Each primary write and secondary write counts separately.
 - The default `-LogDirectory` is `C:\bats\logs\ClearPassSync`. Each run writes
   a timestamped log. `-ExportCsv` adds an endpoint report. `-FullLog` includes
   unchanged records. Protect reports and apply local retention rules.

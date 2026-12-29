@@ -34,8 +34,10 @@ function Add-Claim($Table,$Key,$Serial,$Conflicts,$Reason) {
 
 function Get-InventoryIndex($Run,$Collected,$Endpoints) {
     $groups=@{}
+    $repeats=@{}
     $bad=@{}
     $macs=@{}
+    $reserved=@{}
     # Keep the reporting index independent from the addresses used for matching.
     $reported=@{}
     $Run.SharedReportedMac=@{}
@@ -51,7 +53,10 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
         foreach ($row in $Collected[$source].Rows) {
             $sn=$row.Serial
             if ($row.SourceId) { Add-Claim $ids "$source|$($row.SourceId)" $sn $bad 'Source ID conflict' }
-            foreach ($address in $row.Macs) { Add-Claim $macs $address $sn $Run.SharedCurrentMac 'MAC claimed by multiple devices' }
+            foreach ($address in $row.Macs) {
+                Add-Claim $macs $address $sn $Run.SharedCurrentMac 'MAC claimed by multiple devices'
+                if (!$sn -or $row.State -eq 'Review') { $reserved[$address]=$true }
+            }
             if ($Collected.ContainsKey('ChromeOS')) {
                 foreach ($address in $row.ReportedMacs) { Add-Claim $reported $address $sn $Run.SharedReportedMac $true }
             }
@@ -68,9 +73,13 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
             }
             if ($row.State -ne 'Review') { $usable++ }
             if (!$groups[$sn]) { $groups[$sn]=@{} }
-            if ($groups[$sn][$source]) { $bad[$sn]="Duplicate serial in $source" }
             if ($row.State -eq 'Review') { $bad[$sn]="Incomplete $source identity or state"; $Run.AllowAbsence=$false }
-            $groups[$sn][$source]=$row
+            # Retain every claimant. No record in a repeated group can be selected
+            # by its position, and all MAC and ID reservations above still apply.
+            if ($groups[$sn].ContainsKey($source)) {
+                if (!$repeats.ContainsKey($sn)) { $repeats[$sn]=[Collections.Generic.List[object]]::new() }
+                $repeats[$sn].Add($row)
+            } else { $groups[$sn][$source]=$row }
         }
         if (!$usable) {
             $Run.AllowAbsence=$false
@@ -79,9 +88,14 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
         }
     }
 
-    # Keep the underlying MAC conflict even when another review reason takes precedence.
+    # A dock shared by identified devices is not an identity. Incomplete
+    # inventory still reserves its adapters and blocks overlapping claims.
     foreach ($sn in $Run.SharedCurrentMac.Keys) {
-        if (!$bad[$sn]) { $bad[$sn]=$Run.SharedCurrentMac[$sn] }
+        foreach ($row in $groups[$sn].Values) {
+            foreach ($address in $row.Macs) {
+                if ($reserved[$address]) { $bad[$sn]='MAC reserved by incomplete identity' }
+            }
+        }
     }
     foreach ($ep in $Endpoints) {
         $attrs=$ep.Attributes
@@ -102,7 +116,7 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
         }
         if ($ep.Mac -and $macs.ContainsKey($ep.Mac)) {
             if ($macs[$ep.Mac]) { $claims[$macs[$ep.Mac]]=$true }
-            else { foreach ($sn in $serials.Keys) {$bad[$sn]='Shared or unverified MAC'} }
+            elseif ($reserved[$ep.Mac]) { foreach ($sn in $serials.Keys) {$bad[$sn]='MAC reserved by incomplete identity'} }
         }
         foreach ($source in $sourceOrder) {
             $id=([string]$attrs[$idFields[$source]]).Trim()
@@ -119,7 +133,53 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
             foreach ($sn in $claims.Keys) { $bad[$sn]="Conflicting serial, source ID or MAC on ClearPass ID $($ep.Id)" }
         }
     }
-    return @{Devices=$groups;Conflicts=$bad;BySerial=$bySerial;ByMac=$byMac;ById=$byId;Macs=$macs;Ids=$ids}
+    return @{Devices=$groups;Repeats=$repeats;Conflicts=$bad;BySerial=$bySerial;ByMac=$byMac;ById=$byId;Macs=$macs;Ids=$ids;Reserved=$reserved}
+}
+
+function Test-ConfirmedCoManagement($Group,$Endpoint,$Index) {
+    # Every pair must share a current adapter or have both provider IDs
+    # verified on the same unambiguous, serial-matched ClearPass record.
+    $rows=@($Group.Values)
+    for ($i=0; $i -lt $rows.Count; $i++) {
+        $left=$rows[$i]
+        for ($j=$i+1; $j -lt $rows.Count; $j++) {
+            $right=$rows[$j]
+            if ($Endpoint -and $left.SourceId -and $right.SourceId -and
+                $Endpoint.Attributes[$idFields[$left.Source]] -ceq $left.SourceId -and
+                $Endpoint.Attributes[$idFields[$right.Source]] -ceq $right.SourceId) { continue }
+            $shared=$false
+            if ($left.State -eq 'Active' -and $right.State -eq 'Active') {
+                foreach ($mac in $left.Macs) {
+                    if ($mac -in $right.Macs -and $Index.Macs[$mac] -eq $left.Serial) { $shared=$true; break }
+                }
+            }
+            if (!$shared) { return $false }
+        }
+    }
+    return $true
+}
+
+function Write-DuplicateSerial($Run,$Serial,$Group,$ExtraRows,$SerialRows,$Reason,$History) {
+    $rows=@($Group.Values)
+    if ($ExtraRows) { $rows+=$ExtraRows.ToArray() }
+    $cpIds=@($SerialRows | ForEach-Object { $_.Id } | Sort-Object)
+    $Run.DuplicateSerials++
+    $Run.DuplicateRows+=$rows.Count
+    Write-SyncLog $Run "Duplicate serial $Serial | Inventory rows=$($rows.Count) | ClearPass IDs=$($cpIds -join ', ') | $Reason" WARN
+    foreach ($row in $rows) {
+        Add-SyncResult -Run $Run -Source $row.Source -Serial $Serial -Action Skipped -Reason $Reason `
+            -DeviceName $row.Name -Mac ($row.Macs -join ', ') -SourceId $row.SourceId `
+            -GoogleStatus $row.Attributes['Google Status'] -DuplicateSerial $true
+    }
+    foreach ($ep in $SerialRows) {
+        if (!$rows.Count) {
+            Add-SyncResult -Run $Run -Source ClearPass -Serial $Serial -Action Skipped -Reason $Reason `
+                -Endpoint $ep -Mac $ep.Mac -DuplicateSerial $true
+        } elseif ($History.Entries[$ep.Id]) {
+            # A duplicate is evidence of presence, never a confirmation of absence.
+            $History.Entries[$ep.Id].Since=''
+        }
+    }
 }
 
 function Get-InventoryAttributes($Run,$Group,$Endpoint) {
@@ -156,10 +216,16 @@ function Get-InventoryAttributes($Run,$Group,$Endpoint) {
     return $wanted
 }
 
-function Get-EndpointConflict($Index,$Group,$Serial,$Endpoint) {
+function Get-EndpointConflict($Index,$Group,$Serial,$Endpoint,[switch]$SingleActiveSerial) {
     if ($Endpoint.Status -notin 'Known','Unknown') { return "Protected status $($Endpoint.Status)" }
     if ($Endpoint.Mac -and $Index.Macs.ContainsKey($Endpoint.Mac) -and $Index.Macs[$Endpoint.Mac] -ne $Serial) {
-        return 'Endpoint MAC conflict'
+        $shared=$false
+        if ($SingleActiveSerial -and !$Index.Macs[$Endpoint.Mac] -and !$Index.Reserved[$Endpoint.Mac]) {
+            foreach ($row in $Group.Values) {
+                if ($row.State -eq 'Active' -and $Endpoint.Mac -in $row.Macs) { $shared=$true; break }
+            }
+        }
+        if (!$shared) { return 'Endpoint MAC conflict' }
     }
     foreach ($source in $sourceOrder) {
         $id=([string]$Endpoint.Attributes[$idFields[$source]]).Trim()
@@ -176,9 +242,84 @@ function Get-EndpointFingerprint($Endpoint,$Serial) {
     return "$Serial|$($Endpoint.RawMac)|$($a.'Mosyle deviceudid')|$($a.Action1EndpointId)|$($a.'Google Device ID')"
 }
 
+function Resolve-AdapterGroup($Run,$Index,$Group,$Serial,$Records) {
+    # The serial locates candidates. Verify every record independently before
+    # selecting a primary. Never infer ownership from the serial alone.
+    if (!$Group.Count) { return @{Reason='No current inventory identity'} }
+    if (!$Run.AllowDeactivation -or !$Run.AllowAbsence) { return @{Reason='Full healthy inventory required for adapter cleanup'} }
+    if ($Index.Conflicts[$Serial]) { return @{Reason=$Index.Conflicts[$Serial]} }
+    $ids=@{}
+    $current=@{}
+    $wifi=@{}
+    $active=$false
+    foreach ($row in $Group.Values) {
+        if ($row.State -ne 'Active') {continue}
+        $active=$true
+        $addresses=if ($row.Source -eq 'Action1') { $row.CreateMacs } else { $row.Macs }
+        foreach ($m in $addresses) {
+            if ($Index.Macs[$m] -eq $Serial) { $current[$m]=$true }
+        }
+        foreach ($key in 'Mosyle wifi_mac_address','Google MAC','Action1WiFiMacAddress') {
+            $m=ConvertTo-SyncMac $row.Attributes[$key]
+            if ($m -and $m -in $addresses) { $wifi[$m]=$true }
+        }
+    }
+    $best=$null
+    $bestRank=100
+    $tie=$false
+    foreach ($ep in $Records) {
+        $ids[$ep.Id]=$true
+        $a=$ep.Attributes
+        $conflict=Get-EndpointConflict $Index $Group $Serial $ep
+        if ($conflict) { return @{Reason="ID $($ep.Id) - $conflict"} }
+        if (!$ep.Mac) { return @{Reason="Invalid MAC on ID $($ep.Id)"} }
+        foreach ($field in $serialFields) {
+            if (([string]$a[$field]).Trim() -and (Get-SerialKey $a[$field]) -ne $Serial) {
+                return @{Reason="Unverified serial on ID $($ep.Id)"}
+            }
+        }
+        $owners=@(Get-StoredOwners $a)
+        if (!$owners.Count -and ([string]$a.Source).Trim()) {
+            return @{Reason="Unrecognized owner on ID $($ep.Id)"}
+        }
+        $verifiedId=$false
+        foreach ($owner in $owners) {
+            $sourceRow=$Group[$owner]
+            if (!$sourceRow) {return @{Reason="Unverified $owner ownership on ID $($ep.Id)"}}
+            $id=([string]$a[$idFields[$owner]]).Trim()
+            if ($id -and $id -ceq $sourceRow.SourceId) { $verifiedId=$true }
+            if (!$active -and (!$id -or (Get-SerialKey $a[$ownerSerial[$owner]]) -ne $Serial -or
+                ($owner -eq 'Mosyle' -and $a['Mosyle os'] -ne $sourceRow.Attributes['Mosyle os']))) {
+                return @{Reason="Incomplete inactive identity on ID $($ep.Id)"}
+            }
+        }
+        if (!$verifiedId -and !$current[$ep.Mac]) { return @{Reason="No verified device ID or current adapter on ID $($ep.Id)"} }
+        if (!$active -and $Group.Count -gt 1 -and !(Test-ConfirmedCoManagement $Group $ep $Index)) {
+            return @{Reason="Unconfirmed inactive co-management on ID $($ep.Id)"}
+        }
+        if (!$active -or $a['Mosyle MAC retired'] -in 'true','1') {continue}
+        # Prefer a current adapter, then an established Known endpoint, then
+        # explicitly identified Wi-Fi. Equal evidence is a manual decision.
+        $rank=0
+        if (!$current[$ep.Mac]) { $rank+=4 }
+        if ($ep.Status -ne 'Known') { $rank+=2 }
+        if (!$wifi[$ep.Mac]) { $rank++ }
+        if ($rank -lt $bestRank) { $best=$ep; $bestRank=$rank; $tie=$false }
+        elseif ($rank -eq $bestRank) { $tie=$true }
+    }
+    foreach ($row in $Group.Values) {
+        foreach ($linked in $Index.ById["$($row.Source)|$($row.SourceId)"]) {
+            if (!$ids[$linked.Id]) { return @{Reason="Provider ID also linked to ID $($linked.Id)"} }
+        }
+    }
+    if (!$active) { return @{Inactive=$true;Ids=$ids} }
+    if (!$best -or $tie) { return @{Reason='No unique primary adapter'} }
+    return @{Primary=$best;Ids=$ids}
+}
+
 function New-InventoryJob($Endpoint,$Serial,$Source,$Mac,$Goal,$Wanted,$Reason,$Name,$Priority) {
     [pscustomobject]@{Endpoint=$Endpoint;Serial=$Serial;Source=$Source;Mac=$Mac;Goal=$Goal;Wanted=$Wanted
-        Reason=$Reason;Name=$Name;Priority=$Priority;Verified=$null}
+        Reason=$Reason;Name=$Name;Priority=$Priority;Verified=$null;PrimaryJob=$null;Step=0;Role='';PrimaryId=''}
 }
 
 function Get-InactiveJob($Run,$Index,$Group,$Serial,$Endpoint,$History,$Collected,$Config) {
@@ -255,6 +396,8 @@ function Get-InactiveJob($Run,$Index,$Group,$Serial,$Endpoint,$History,$Collecte
 function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
     $idx=Get-InventoryIndex $Run $Collected $Endpoints
     $plan=[Collections.Generic.List[object]]::new()
+    $Run.DuplicateSerials=0
+    $Run.DuplicateRows=0
     $keys=@{}
     foreach ($s in $idx.Devices.Keys) { $keys[$s]=$true }
     foreach ($s in $idx.BySerial.Keys) { $keys[$s]=$true }
@@ -267,8 +410,34 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
         $possible=@{}
         $createMacs=@()
         $serialRows=$idx.BySerial[$sn]
+        $extra=$idx.Repeats[$sn]
+        if ($extra) {
+            $issues=@()
+            $repeatedSources=($extra | Select-Object -ExpandProperty Source -Unique | Sort-Object) -join ', '
+            $issues+="Duplicate serial in $repeatedSources"
+            if ($serialRows.Count -gt 1) { $issues+='Multiple ClearPass endpoints with this serial' }
+            Write-DuplicateSerial $Run $sn $group $extra $serialRows ($issues -join '. ') $History
+            continue
+        }
+        $adapters=$null
+        if ($serialRows.Count -gt 1) {
+            $adapters=Resolve-AdapterGroup $Run $idx $group $sn $serialRows
+            if ($adapters.Reason) {
+                Write-DuplicateSerial $Run $sn $group $null $serialRows "Multiple ClearPass endpoints with this serial. $($adapters.Reason)" $History
+                continue
+            }
+            if ($adapters.Inactive) {
+                # Each owner must independently prove explicit inactivity.
+                foreach ($record in $serialRows) {
+                    $inactive=Get-InactiveJob $Run $idx $group $sn $record $History $Collected $Config
+                    if ($inactive) { $plan.Add($inactive) }
+                }
+                continue
+            }
+        }
         $retired=$false
         foreach ($ep in $serialRows) {
+            if ($adapters -and $ep.Id -ne $adapters.Primary.Id) {continue}
             if ($ep.Attributes['Mosyle MAC retired'] -in 'true','1') { $retired=$true; continue }
             $possible[$ep.Id]=$ep
         }
@@ -278,12 +447,23 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
             if (!$row) {continue}
             if ($row.State -eq 'Active') {
                 $active+=$row
-                if ($src -eq 'Action1') { $createMacs+=@($row.CreateMacs) }
-                else { $createMacs+=$row.Macs }
+                $addresses=if ($src -eq 'Action1') { $row.CreateMacs } else { $row.Macs }
+                foreach ($address in $addresses) {
+                    if ($idx.Macs[$address] -eq $sn) { $createMacs+=$address }
+                }
             }
             foreach ($m in $row.Macs) {
+                # Shared adapters are reporting data only. An existing serial
+                # match always takes precedence over a MAC-only candidate.
+                if ($idx.Macs[$m] -ne $sn) { continue }
                 $ep=$idx.ByMac[$m]
                 if (!$ep) {continue}
+                if ($serialRows.Count) {
+                    if (!$possible[$ep.Id] -and !($adapters -and $adapters.Ids[$ep.Id]) -and !$reason) {
+                        Add-SyncResult $Run $sources $sn Review 'Additional MAC match without verified serial. Left unchanged' $ep '' $row.Name $m
+                    }
+                    continue
+                }
                 # An inactive adapter cannot establish a new link to an unrelated row.
                 if ($row.State -ne 'Active' -and !$possible[$ep.Id]) {
                     if ($active.Count -or $group.Count -gt 1) { $reason='Inactive adapter points to another endpoint' }
@@ -293,8 +473,12 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
                 $possible[$ep.Id]=$ep
             }
             foreach ($ep in $idx.ById["$src|$($row.SourceId)"]) {
+                if ($adapters -and $adapters.Ids[$ep.Id]) {continue}
                 if (!$possible[$ep.Id] -and $ep.Attributes['Mosyle MAC retired'] -notin 'true','1') { $reason="Unresolved $src ID match" }
             }
+        }
+        if (!$serialRows.Count -and !$possible.Count -and !$createMacs.Count -and $Run.SharedCurrentMac[$sn] -and !$reason) {
+            $reason='No serial match or uncontested adapter'
         }
         if (!$group.Count -and !$possible.Count) {continue}
         if ($possible.Count -gt 1) { $reason="Multiple ClearPass endpoints: $(($possible.Keys | Sort-Object) -join ', ')" }
@@ -302,7 +486,16 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
         $ep=$null
         if ($possible.Count -eq 1) {
             $ep=@($possible.Values)[0]
-            if (!$reason) { $reason=Get-EndpointConflict $idx $group $sn $ep }
+            if (!$reason) { $reason=Get-EndpointConflict $idx $group $sn $ep -SingleActiveSerial:($serialRows.Count -eq 1 -and $active.Count -gt 0) }
+        }
+        if ($group.Count -gt 1) {
+            $anchor=if ($ep -and $serialRows.Count) { $ep }
+            if (!(Test-ConfirmedCoManagement $group $anchor $idx)) {
+                $why="Duplicate serial across $sources without confirmed co-management"
+                if ($reason) { $why+=". $reason" }
+                Write-DuplicateSerial $Run $sn $group $null $serialRows $why $History
+                continue
+            }
         }
         if (!$group.Count -and !$idx.Conflicts[$sn]) {
             if (!$ep -or !(Get-StoredOwners $ep.Attributes)) {continue}
@@ -341,16 +534,34 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
             if ($ep.Status -eq 'Unknown') { $priority=1 }
         }
         $wanted=Get-InventoryAttributes $Run $group $ep
-        $plan.Add((New-InventoryJob $ep $sn $sources $mac Known $wanted $match $name $priority))
+        $primary=New-InventoryJob $ep $sn $sources $mac Known $wanted $match $name $priority
+        $plan.Add($primary)
+        if ($adapters) {
+            $primary.Priority=1
+            $primary.Role='Primary'
+            $primary.PrimaryId=$ep.Id
+            $primary.Reason='Verified primary for multiple adapters'
+            foreach ($other in $serialRows) {
+                if ($other.Id -eq $ep.Id) {continue}
+                $secondary=New-InventoryJob $other $sn $sources $other.Mac Unknown @{} "Verified secondary adapter for primary ID $($ep.Id)" $name 1
+                $secondary.Role='Secondary'
+                $secondary.PrimaryId=$ep.Id
+                $secondary.PrimaryJob=$primary
+                $secondary.Step=1
+                $plan.Add($secondary)
+            }
+        }
     }
     if (!$Run.AllowDeactivation) {
-        # A late per-device lookup can fail after other inactive jobs were planned.
+        # A late per-device lookup can fail after other groups were planned.
         foreach ($job in $plan.ToArray()) {
-            if ($job.Goal -ne 'Unknown') {continue}
-            Add-SyncResult $Run $job.Source $job.Serial Review 'Inactive changes suspended' $job.Endpoint '' '' $job.Mac
+            if ($job.Goal -ne 'Unknown' -and !$job.Role) {continue}
+            Add-SyncResult $Run $job.Source $job.Serial Review 'Inactive changes and adapter cleanup suspended' $job.Endpoint '' '' $job.Mac `
+                -AdapterRole $job.Role -PrimaryEndpointId $job.PrimaryId
             $null=$plan.Remove($job)
         }
     }
+    Write-SyncLog $Run "Duplicate serial groups=$($Run.DuplicateSerials) | Inventory rows skipped for duplicate serials=$($Run.DuplicateRows)"
     return ,$plan.ToArray()
 }
 Export-ModuleMember -Function New-SyncPlan,Get-EndpointFingerprint

@@ -64,14 +64,25 @@ is_deleted
    its source ID and valid MACs to prevent another device claiming them.
 2. Compare `Serial Number`, `Mosyle serial_number`, `Action1SerialNumber`,
    `Google Serial Number`, their legacy aliases and `Inventory Serial Number`.
-   Check the provider IDs as well. Merge agreeing rows from different sources.
-   Never resolve conflicting serials, shared current MACs or multiple possible primary
-   endpoints by choosing the first row. Log them for manual review.
+   Check the provider IDs as well. If a normalized serial repeats within any
+   selected inventory, skip every device in that group before matching,
+   creation, updates or cleanup, even if the adapter records look valid. Preserve ID
+   and MAC claims and log each source record separately with its name and ID.
+   Recompute duplicates every run. Never block a device by its name.
+   When a serial appears once per source, require every pair of sources to
+   share a current MAC exclusive to that serial or have both provider IDs
+   verified on one serial-matched ClearPass endpoint. Send conflicting serials
+   and ambiguous primary matches to review. Never choose a winner by row order.
+   A corrected hardware serial cannot automatically replace a different serial
+   stored in ClearPass.
 3. Prefer a single verified serial match, including when a MAC is absent,
    invalid or changed. Update by endpoint ID and preserve `mac_address`. Keep
    the existing adapter attributes when their values are missing. Compare both
    Wi-Fi and Ethernet MACs after normalization and deduplication. A unique MAC
-   can fill in a missing serial only after all identity checks pass.
+   can fill in a missing serial only after all identity checks pass. A MAC
+   shared by identified active devices is reporting data. It cannot override
+   a unique serial, establish ownership, select a primary, or authorize a
+   creation or retirement. Protect adapters claimed by incomplete identities.
 4. Set eligible active endpoints to `Known`. Never move, delete or recreate a
    matching endpoint, reactivate a retired adapter by guesswork, or change a
    manually `Disabled` endpoint. Create only with a valid uncontested source MAC
@@ -95,7 +106,19 @@ is_deleted
    MAC reservations for incomplete identities. Log Google status separately
    from ClearPass status. Include reported overlaps and current MAC conflicts
    in the CSV and summarize both by Google status in the log.
-7. Protect unrelated endpoints and local history. Treat state files, logs and
+7. Distinguish multiple ClearPass adapters from duplicate inventory serials.
+   Require a complete, unfiltered, healthy inventory for adapter cleanup.
+   Require agreement of every stored serial and provider ID on every record,
+   plus a matching provider ID or a current, uncontested inventory MAC per
+   record. Hold the entire group for missing evidence, disputed ownership,
+   protected status, shared endpoint MACs or a tie. For an active device,
+   prefer a current adapter, then Known status, then confirmed Wi-Fi. Never
+   promote a retired adapter. Update the primary with the device attributes.
+   Before each status-only secondary PATCH to Unknown, re-read the secondary
+   and confirm that the verified primary is unchanged and Known. Respect
+   the write cap and log both IDs. If all owners are explicitly inactive,
+   apply the normal verified inactivity checks to each record.
+8. Protect unrelated endpoints and local history. Treat state files, logs and
    reports as private. Keep credentials, API bodies and bearer headers out of
    logs. Avoid running legacy jobs concurrently with the combined writer.
 

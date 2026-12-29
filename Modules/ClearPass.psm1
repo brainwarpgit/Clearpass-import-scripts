@@ -112,7 +112,7 @@ function Test-SameSnapshot($Old,$Fresh) {
 
 function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
     $seen=@{}
-    foreach ($job in ($Plan | Sort-Object Priority,Serial)) {
+    foreach ($job in ($Plan | Sort-Object Priority,Serial,Step)) {
         $endpoint=$job.Endpoint
         $old=@{}
         if ($endpoint) {
@@ -127,7 +127,8 @@ function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
         $operation=if (!$endpoint) {'Create'} elseif ($job.Goal -eq 'Unknown' -and $body.status) {'MarkUnknown'} else {'Update'}
         $keys=@($delta.Keys | Sort-Object)
         if ($body.status) { $keys+="status=$($job.Goal)" }
-        $report=@{Run=$Run;Source=$job.Source;Serial=$job.Serial;Reason=$job.Reason;Endpoint=$endpoint;Mac=$job.Mac;DeviceName=$job.Name;Fields=($keys -join ', ')}
+        $report=@{Run=$Run;Source=$job.Source;Serial=$job.Serial;Reason=$job.Reason;Endpoint=$endpoint;Mac=$job.Mac;DeviceName=$job.Name;Fields=($keys -join ', ')
+            AdapterRole=$job.Role;PrimaryEndpointId=$job.PrimaryId}
         if (!$body.Count) {
             Add-SyncResult @report -Action Unchanged
             $job.Verified=$endpoint
@@ -157,6 +158,18 @@ function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
                 $fresh=Get-ClearPassRecord $Run $Connection $endpoint.Id
                 if (!(Test-SameSnapshot $endpoint $fresh)) {
                     $report.Reason='Endpoint changed during sync'
+                    Add-SyncResult @report -Action Review
+                    continue
+                }
+            }
+            if ($job.Role -eq 'Secondary') {
+                # Even an unchanged primary must still be Known just before
+                # the secondary PATCH. A skipped or raced primary cannot authorize it.
+                $verified=$job.PrimaryJob.Verified
+                if (!$Run.AllowDeactivation -or !$Run.AllowAbsence -or !$verified -or
+                    $verified.Id -ne $job.PrimaryId -or $verified.Status -ne 'Known' -or
+                    !(Test-SameSnapshot $verified (Get-ClearPassRecord $Run $Connection $verified.Id))) {
+                    $report.Reason='Secondary held because the primary could not be verified as Known'
                     Add-SyncResult @report -Action Review
                     continue
                 }
