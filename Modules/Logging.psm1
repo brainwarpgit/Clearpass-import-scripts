@@ -6,6 +6,47 @@ function Write-SyncLog($Run, [string]$Text, [string]$Level='INFO') {
     Write-Host $line
 }
 
+function Invoke-SyncLogRetention($Run, [int]$Days) {
+    if ($Days -le 0) {
+        Write-SyncLog $Run 'Log retention disabled'
+        return
+    }
+    $cutoff=$Run.Now.AddDays(-$Days)
+    try {
+        $current=Get-Item -LiteralPath $Run.LogFile -ErrorAction Stop
+        $folder=$current.Directory
+        if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            Write-SyncLog $Run 'Log retention skipped a linked log directory.' WARN
+            return
+        }
+        $files=Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'ClearPassSync-*' -ErrorAction Stop
+    } catch {
+        Write-SyncLog $Run 'Log retention could not list the log directory. Check permissions.' WARN
+        return
+    }
+
+    $expired=0
+    $removed=0
+    foreach ($file in $files) {
+        # Protect both outputs of this run and anything outside our filename format.
+        if ($file.BaseName -eq $current.BaseName -or $file.LastWriteTimeUtc -ge $cutoff -or
+            ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        if ($file.Name -notmatch '^ClearPassSync-([0-9]{8}-[0-9]{6}-[0-9]{3})\.(?:log|csv)\z') { continue }
+        $stamp=[datetime]::MinValue
+        if (![datetime]::TryParseExact($Matches[1], 'yyyyMMdd-HHmmss-fff', [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::None, [ref]$stamp)) { continue }
+        $expired++
+        if (!$Run.Apply) { continue }
+        try {
+            Remove-Item -LiteralPath $file.FullName -ErrorAction Stop
+            $removed++
+        } catch {
+            Write-SyncLog $Run "Log retention could not remove $($file.Name). Check file locks and permissions." WARN
+        }
+    }
+    Write-SyncLog $Run "Log retention | Days=$Days | Expired=$expired | Removed=$removed"
+}
+
 function Add-SyncResult($Run, $Source, $Serial, $Action, $Reason, $Endpoint, $Fields, $DeviceName, $Mac, $GoogleStatus, $SourceId, [bool]$DuplicateSerial=$false, $AdapterRole, $PrimaryEndpointId) {
     if ($Serial -and !$DuplicateSerial -and !$GoogleStatus) { $GoogleStatus=$Run.GoogleStatus[$Serial] }
     $sourceText=if ($SourceId) { " | SourceId=$SourceId" } else { '' }
@@ -86,4 +127,4 @@ function Complete-SyncLog($Run, $ExportCsv) {
     }
     Write-SyncLog $Run "$($Run.Outcome) | Mode=$($Run.Mode) | Failed sources=$($Run.Failed -join ',') | ClearPass endpoints=$($Run.EndpointCount) | Warnings=$($Run.Warnings) | Writes attempted=$($Run.Writes) | Elapsed=$($Run.Clock.Elapsed)"
 }
-Export-ModuleMember -Function Write-SyncLog,Add-SyncResult,Complete-SyncLog
+Export-ModuleMember -Function Write-SyncLog,Invoke-SyncLogRetention,Add-SyncResult,Complete-SyncLog

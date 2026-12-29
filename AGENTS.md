@@ -131,6 +131,12 @@ is_deleted
 8. Protect unrelated endpoints and local history. Treat state files, logs and
    reports as private. Keep credentials, API bodies and bearer headers out of
    logs. Avoid running legacy jobs concurrently with the combined writer.
+9. Keep combined sync logs and CSV reports for 30 days by default. Use
+   `-LogRetentionDays 0` to disable cleanup. Preview reports expired files
+   without removing them. On `-Apply`, remove only expired timestamped sync
+   files directly in the configured log folder, using UTC last write time.
+   Preserve current outputs, links, subfolders, unrelated files and sync
+   history. Log cleanup failures as warnings and continue reconciliation.
 
 ## Secrets and agent access
 

@@ -150,7 +150,7 @@ try {
     }
     Reset-Lab
     $moduleCheck=@(& $subject -CheckModules -LogDirectory $logs -StateDirectory $stateDir)
-    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True' -and $moduleCheck -match 'Inventory\.psm1$' -and
+    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True .+LogRetention=True' -and $moduleCheck -match 'Inventory\.psm1$' -and
         !$SyncLab.calls.Count -and !(Test-Path $logs) -and !(Test-Path $stateDir)) 'Module checks must finish before settings, logging and network access'
     # Replace the files after a successful import. A cached module would mask the
     # incompatible deployment, and a second cached import would hide the repair.
@@ -602,6 +602,39 @@ try {
         }
     }
     Write-Host 'PASS Action1 missing-ID confirmation and late provider outage'
+    Reset-Lab
+    # Age only synthetic files in an isolated log folder.
+    $logs=Join-Path $tmp 'retention'
+    $subfolder=Join-Path $logs 'archive'
+    $null=New-Item -ItemType Directory -Path $subfolder -Force
+    $oldLog=Join-Path $logs 'ClearPassSync-20010101-102030-111.log'
+    $oldCsv=[IO.Path]::ChangeExtension($oldLog,'csv')
+    $recent=Join-Path $logs 'ClearPassSync-20010102-102030-222.log'
+    $keep=@(
+        (Join-Path $logs 'GAM-ChromeOS-Investigation.csv')
+        (Join-Path $logs 'ClearPassSync-notes.log')
+        (Join-Path $logs 'ClearPassSync-20010231-102030-333.csv')
+        (Join-Path $logs 'ClearPassSync-20010101-102030-111.xml')
+        (Join-Path $logs 'ClearPassSync-20010101-102030-111.log.bak')
+        (Join-Path $subfolder 'ClearPassSync-20010101-102030-444.log')
+    )
+    $now=[datetime]::UtcNow
+    foreach ($file in @($oldLog,$oldCsv,$recent)+$keep) {
+        [IO.File]::WriteAllText($file,'fixture')
+        [IO.File]::SetLastWriteTimeUtc($file,$now.AddDays(-31))
+    }
+    [IO.File]::SetLastWriteTimeUtc($recent,$now.AddDays(-29))
+    Invoke-Lab
+    Assert-Test ($TestOutput -match 'Log retention \| Days=30 \| Expired=2 \| Removed=0' -and (Test-Path $oldLog) -and (Test-Path $oldCsv)) 'Preview reports expired files without deleting them'
+    Invoke-Lab @{Apply=$true;LogRetentionDays=0}
+    Assert-Test ($TestOutput -match 'Log retention disabled' -and (Test-Path $oldLog) -and (Test-Path $oldCsv)) 'Zero disables retention'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($TestOutput -match 'Log retention \| Days=30 \| Expired=2 \| Removed=2' -and !(Test-Path $oldLog) -and !(Test-Path $oldCsv) -and (Test-Path $recent) -and !$SyncLab.writes.Count) 'Default retention prunes old logs and CSVs without ClearPass writes'
+    Invoke-Lab @{Apply=$true;LogRetentionDays=7;ExportCsv=$true}
+    Assert-Test ($TestOutput -match 'Log retention \| Days=7 \| Expired=1 \| Removed=1' -and !(Test-Path $recent)) 'Respect custom retention and last write time'
+    foreach ($file in $keep) { Assert-Test (Test-Path -LiteralPath $file) 'Keep unrelated files, invalid timestamps and subfolders' }
+    Assert-Test (@(Get-ChildItem -LiteralPath $logs -File | Where-Object LastWriteTimeUtc -ge $now.AddDays(-1)).Count -eq 5) 'Preserve the four new logs and the current CSV'
+    Write-Host 'PASS preview, disabled, default and custom log retention and protected files'
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }

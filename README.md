@@ -17,10 +17,10 @@ before starting a full run.
 ```
 
 Confirm the displayed folder is your intended deployment and look for
-`AdapterPlanner=True` and `AdapterReport=True`. These checks confirm the
-loaded planner and report support adapter cleanup. They do not check API
-access. This command exits before reading credentials, starting GAM,
-contacting services or creating logs or state files.
+`AdapterPlanner=True`, `AdapterReport=True` and `LogRetention=True`.
+These checks confirm the loaded modules support adapter cleanup and log
+retention. This command exits before reading credentials, starting GAM,
+contacting services or accessing logs or state files.
 
 Run from this directory in Windows PowerShell 5.1 under the account configured
 for GAM 7. The default run contacts live inventory services and writes local
@@ -190,7 +190,17 @@ failed source never proves absence. Other verified active updates may continue.
   Each primary write and secondary write counts separately.
 - The default `-LogDirectory` is `C:\bats\logs\ClearPassSync`. Each run writes
   a timestamped log. `-ExportCsv` adds an endpoint report. `-FullLog` includes
-  unchanged records. Protect reports and apply local retention rules.
+  unchanged records. Keep the directory private.
+- `-LogRetentionDays` defaults to **30**. Preview reports expired file counts.
+  Each `-Apply` removes expired files at startup, even for filtered runs or
+  when no endpoint needs updating. Use `-LogRetentionDays 60` to keep files
+  for 60 days or `-LogRetentionDays 0` to disable cleanup.
+- Retention uses the last modification time in UTC. It covers only
+  `ClearPassSync-yyyyMMdd-HHmmss-fff.log` and the corresponding `.csv` files
+  directly in the configured log folder. It skips the current run, links
+  and subfolders. The log lists expired and removed counts. Cleanup failures
+  produce warnings and the sync continues. This local cleanup leaves the
+  ClearPass audit log and sync history untouched.
 - The log starts with the loaded module directory and PowerShell version.
   Look for `Review reason` totals at the end. A `Review` entry leaves the
   endpoint unchanged. Only `WouldMarkUnknown` previews a transition to

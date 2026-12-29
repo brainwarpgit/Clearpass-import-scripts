@@ -5,6 +5,10 @@
 .DESCRIPTION
     Default is preview. Use -Apply for writes and -CreateMissing for creation.
     Only a complete, unfiltered all-source apply can record absence or deactivate.
+.PARAMETER LogRetentionDays
+    Keep combined sync logs and CSV reports for 30 days by default. Preview
+    reports the number of expired files. Use -Apply to remove them or 0 to
+    disable retention cleanup.
 .EXAMPLE
     .\Sync-ClearPass.ps1 -FullLog -ExportCsv
 .EXAMPLE
@@ -33,7 +37,8 @@ param(
     [ValidateRange(0,60000)][int]$Action1RequestDelayMs=2200,
     [ValidateRange(0,60000)][int]$ClearPassRequestDelayMs=250,
     [string]$LogDirectory='C:\bats\logs\ClearPassSync',
-    [string]$StateDirectory=(Join-Path $PSScriptRoot '.sync-state')
+    [string]$StateDirectory=(Join-Path $PSScriptRoot '.sync-state'),
+    [ValidateRange(0,36500)][int]$LogRetentionDays=30
 )
 $ErrorActionPreference='Stop'
 # A reused PowerShell session can keep modules from the previous deployment.
@@ -44,12 +49,13 @@ foreach ($module in 'Logging','Device','Transport','Mosyle','Action1','ChromeOS'
 }
 $adapterPlanner=& $loadedModules.Inventory { Test-Path -LiteralPath 'Function:\Resolve-AdapterGroup' }
 $adapterReport=$loadedModules.Logging.ExportedFunctions['Add-SyncResult'].Parameters.ContainsKey('PrimaryEndpointId')
-$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
+$logRetention=$loadedModules.Logging.ExportedFunctions.ContainsKey('Invoke-SyncLogRetention')
+$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | LogRetention=$logRetention | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
 if ($CheckModules) {
     Write-Output $moduleSummary
     foreach ($loaded in $loadedModules.Values) { Write-Output "$($loaded.Name) | $($loaded.Path)" }
 }
-if (!$adapterPlanner -or !$adapterReport) {
+if (!$adapterPlanner -or !$adapterReport -or !$logRetention) {
     throw "Incompatible matching or reporting modules. Update the entire Modules folder beside this script. $moduleSummary"
 }
 if ($CheckModules) { return }
@@ -123,6 +129,7 @@ try {
     Write-SyncLog $run "$($run.Mode) | Sources=$($requested -join ',') | Serial=$filter | MaxPatches=$MaxPatches | CreateMissing=$CreateMissing"
     Write-SyncLog $run "Run log $($run.LogFile)"
     Write-SyncLog $run $moduleSummary
+    Invoke-SyncLogRetention $run $LogRetentionDays
     $stage='loading settings'
     $config=Read-SyncSettings
     $collected=@{}
