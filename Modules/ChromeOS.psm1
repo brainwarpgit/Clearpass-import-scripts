@@ -108,7 +108,11 @@ function Get-ChromeOSInventory($Run,[string]$GamPath) {
                     $mac=ConvertTo-SyncMac $device.$key
                     if ($mac) { $macs+=$mac } else { $attrs.Remove($ChromeMap[$key]) }
                 }
-                $rows.Add((New-InventoryDevice ChromeOS $sn $id $state $attrs $macs $null $device.model 'ChromeOS' $device.osVersion $device.annotatedAssetId))
+                $row=New-InventoryDevice ChromeOS $sn $id $state $attrs $macs $null $device.model 'ChromeOS' $device.osVersion $device.annotatedAssetId
+                # Old adapters may have been reassigned. Keep them in ReportedMacs
+                # for diagnostics only. Incomplete identities still reserve their MACs.
+                if ($row.Serial -and $row.State -eq 'Inactive') { $row.Macs=@() }
+                $rows.Add($row)
             }
         } finally {
             Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue

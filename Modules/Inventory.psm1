@@ -36,6 +36,11 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
     $groups=@{}
     $bad=@{}
     $macs=@{}
+    # Keep the reporting index independent from the addresses used for matching.
+    $reported=@{}
+    $Run.SharedReportedMac=@{}
+    $Run.SharedCurrentMac=@{}
+    $Run.GoogleStatus=@{}
     $ids=@{}
     $bySerial=@{}
     $byMac=@{}
@@ -46,9 +51,17 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
         foreach ($row in $Collected[$source].Rows) {
             $sn=$row.Serial
             if ($row.SourceId) { Add-Claim $ids "$source|$($row.SourceId)" $sn $bad 'Source ID conflict' }
-            foreach ($address in $row.Macs) { Add-Claim $macs $address $sn $bad 'MAC claimed by multiple devices' }
+            foreach ($address in $row.Macs) { Add-Claim $macs $address $sn $Run.SharedCurrentMac 'MAC claimed by multiple devices' }
+            if ($Collected.ContainsKey('ChromeOS')) {
+                foreach ($address in $row.ReportedMacs) { Add-Claim $reported $address $sn $Run.SharedReportedMac $true }
+            }
+            if ($source -eq 'ChromeOS' -and $sn) {
+                $status=$row.Attributes['Google Status']
+                if ($Run.GoogleStatus.ContainsKey($sn) -and $Run.GoogleStatus[$sn] -ne $status) { $status='MULTIPLE' }
+                $Run.GoogleStatus[$sn]=$status
+            }
             if (!$sn) {
-                Add-SyncResult $Run $source '' Skipped "No usable serial. Source ID=$($row.SourceId)" $null '' $row.Name ($row.Macs -join ',')
+                Add-SyncResult $Run $source '' Skipped "No usable serial. Source ID=$($row.SourceId)" $null '' $row.Name ($row.Macs -join ',') $row.Attributes['Google Status']
                 # A stable ID protects the matching old row even without a serial.
                 if (!$row.SourceId) { $Run.AllowAbsence=$false }
                 continue
@@ -66,6 +79,10 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
         }
     }
 
+    # Keep the underlying MAC conflict even when another review reason takes precedence.
+    foreach ($sn in $Run.SharedCurrentMac.Keys) {
+        if (!$bad[$sn]) { $bad[$sn]=$Run.SharedCurrentMac[$sn] }
+    }
     foreach ($ep in $Endpoints) {
         $attrs=$ep.Attributes
         $serials=@{}
@@ -167,6 +184,10 @@ function New-InventoryJob($Endpoint,$Serial,$Source,$Mac,$Goal,$Wanted,$Reason,$
 function Get-InactiveJob($Run,$Index,$Group,$Serial,$Endpoint,$History,$Collected,$Config) {
     $a=$Endpoint.Attributes
     $owners=@(Get-StoredOwners $a)
+    if ($Group.ChromeOS -and 'ChromeOS' -notin $owners) {
+        Add-SyncResult $Run ChromeOS $Serial Review 'Unverified ChromeOS ownership' $Endpoint '' '' $Endpoint.Mac
+        return
+    }
     if (!$owners.Count) {return}
     $label=($owners | Sort-Object) -join ', '
     $reason=''
@@ -227,6 +248,7 @@ function Get-InactiveJob($Run,$Index,$Group,$Serial,$Endpoint,$History,$Collecte
     }
     if (!$Run.LegacyOnly) { $wanted['Inventory Active']='false' }
     $reason=if ($absent.Count) {'Confirmed missing after grace period'} else {'Explicitly inactive'}
+    if ($Group.ChromeOS) { $reason+=" (Google $($Group.ChromeOS.Attributes['Google Status']))" }
     New-InventoryJob $Endpoint $Serial $label $Endpoint.Mac Unknown $wanted $reason '' 0
 }
 

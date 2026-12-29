@@ -6,15 +6,28 @@ function Write-SyncLog($Run, [string]$Text, [string]$Level='INFO') {
     Write-Host $line
 }
 
-function Add-SyncResult($Run, $Source, $Serial, $Action, $Reason, $Endpoint, $Fields, $DeviceName, $Mac) {
+function Add-SyncResult($Run, $Source, $Serial, $Action, $Reason, $Endpoint, $Fields, $DeviceName, $Mac, $GoogleStatus) {
+    if ($Serial) { $GoogleStatus=$Run.GoogleStatus[$Serial] }
+    $shared=$null
+    $macReview=$null
+    $googleText=''
+    if ($GoogleStatus) {
+        $googleText=" | GoogleStatus=$GoogleStatus"
+        if ($Serial) {
+            $shared=[bool]$Run.SharedReportedMac[$Serial]
+            $macReview=$Action -eq 'Review' -and $Run.SharedCurrentMac.ContainsKey($Serial)
+            $googleText+=" | SharedReportedMac=$shared | SharedMacReview=$macReview"
+        }
+    }
     $row = [pscustomobject][ordered]@{
         Sources=$Source; Serial=$Serial; Device=$DeviceName; EndpointId=$Endpoint.id
         MAC=$Mac; PreviousStatus=$Endpoint.status; Action=$Action; Reason=$Reason; Fields=$Fields
+        GoogleStatus=$GoogleStatus; SharedReportedMac=$shared; SharedMacReview=$macReview
     }
     $Run.Results.Add($row)
     if ($Run.FullLog -or $Run.Serial -or $Action -ne 'Unchanged') {
-        $level = if ($Action -in 'Review','Limit','Skipped','Failed') {'WARN'} else {'INFO'}
-        Write-SyncLog $Run "$Action | $Source | Serial=$Serial | Name=$DeviceName | ID=$($row.EndpointId) | MAC=$Mac | $Reason | $Fields" $level
+        $level = if ($Action -in 'Review','Limit','Skipped','Failed' -and $Reason -ne 'Inactive without an existing endpoint') {'WARN'} else {'INFO'}
+        Write-SyncLog $Run "$Action | $Source | Serial=$Serial | Name=$DeviceName | ID=$($row.EndpointId) | MAC=$Mac | $Reason | $Fields$googleText" $level
     }
 }
 
@@ -37,6 +50,17 @@ function Complete-SyncLog($Run, $ExportCsv) {
     }
     foreach ($group in ($Run.Results | Group-Object Action | Sort-Object Name)) {
         Write-SyncLog $Run "$($group.Name)=$($group.Count)"
+    }
+    foreach ($group in ($Run.Results | Where-Object GoogleStatus | Group-Object GoogleStatus | Sort-Object Name)) {
+        $shared=0; $blocked=0; $planned=0; $verified=0; $absent=0
+        foreach ($row in $group.Group) {
+            if ($row.SharedReportedMac) { $shared++ }
+            if ($row.SharedMacReview) { $blocked++ }
+            if ($row.Action -eq 'WouldMarkUnknown') { $planned++ }
+            if ($row.Action -eq 'VerifiedMarkUnknown') { $verified++ }
+            if ($row.Reason -eq 'Inactive without an existing endpoint') { $absent++ }
+        }
+        Write-SyncLog $Run "ChromeOS $($group.Name) | Rows=$($group.Count) | SharedReportedMac=$shared | SharedMacReview=$blocked | WouldMarkUnknown=$planned | VerifiedMarkUnknown=$verified | InactiveWithoutEndpoint=$absent"
     }
     Write-SyncLog $Run "$($Run.Outcome) | Mode=$($Run.Mode) | Failed sources=$($Run.Failed -join ',') | ClearPass endpoints=$($Run.EndpointCount) | Warnings=$($Run.Warnings) | Writes attempted=$($Run.Writes) | Elapsed=$($Run.Clock.Elapsed)"
 }

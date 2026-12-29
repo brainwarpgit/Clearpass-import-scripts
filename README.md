@@ -67,6 +67,13 @@ using an environment override.
   detail-only addresses never supply a new endpoint's primary MAC.
 - GAM 7 queries provisioned, disabled and deprovisioned ChromeOS devices and
   preserves the existing `Google ` attributes. Only `ACTIVE` is active.
+  For `DISABLED` and `DEPROVISIONED`, a full run checks the Google serial and
+  device ID against a unique ClearPass endpoint. When all owners explicitly
+  report inactivity and identity checks pass, it proposes `WouldMarkUnknown`
+  immediately. Applying that change marks the endpoint `Unknown` for scheduled
+  ClearPass cleanup. A manually disabled ClearPass endpoint stays disabled.
+  Inactive records without a matching endpoint are skipped. Historical adapter
+  addresses are diagnostic only. Incomplete identities still reserve MACs.
 - The common fields are `Inventory Serial Number`, `Inventory Source`,
   `Inventory Device Name`, `Inventory Device Model`, `Inventory OS`,
   `Inventory OS Version`, `Inventory Asset Tag` and `Inventory Active`. For
@@ -112,6 +119,12 @@ failed source never proves absence. Other verified active updates may continue.
 - The default `-LogDirectory` is `C:\bats\logs\ClearPassSync`. Each run writes
   a timestamped log. `-ExportCsv` adds an endpoint report. `-FullLog` includes
   unchanged records. Protect reports and apply local retention rules.
+- The log summarizes ChromeOS decisions by `GoogleStatus`. In the log and CSV,
+  `SharedReportedMac` includes overlaps with historical adapters, while
+  `SharedMacReview` flags current claims that require review. A serial with
+  multiple shared adapters counts once. `PreviousStatus` is the prior ClearPass
+  status. Look for `WouldMarkUnknown` in previews and `VerifiedMarkUnknown`
+  after writes. Use the full three-source preview to see cleanup decisions.
 - `-Action1RequestDelayMs` defaults to 2200 and `-ClearPassRequestDelayMs`
   defaults to 250 after writes. Read retries are bounded. A failed write or
   verification stops the run. Earlier verified changes are retained.

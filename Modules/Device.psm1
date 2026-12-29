@@ -26,9 +26,10 @@ function New-InventoryDevice {
         if ($value -match '--For-Delete--' -or $value.Length -gt 1000) { $State='Review' }
         $Attributes[$key]=$value
     }
+    $reported=$valid.ToArray()
     [pscustomobject]@{
         Source=$Source; Serial=(Get-SerialKey $Serial); SourceId=$id; State=$State
-        Attributes=$Attributes; Macs=$valid.ToArray(); Name=([string]$Name).Trim()
+        Attributes=$Attributes; Macs=$reported; ReportedMacs=$reported; Name=([string]$Name).Trim()
         Model=$Model; OS=$OS; Version=$Version; AssetTag=$AssetTag
     }
 }

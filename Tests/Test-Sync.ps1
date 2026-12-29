@@ -20,6 +20,14 @@ function Assert-Test($Condition,$Message) {
 function New-TestEndpoint($Id,$Mac,$Serial,$Status='Unknown') {
     @{id=$Id;mac_address=$Mac;status=$Status;attributes=@{'Serial Number'=$Serial;Original='preserved'}}
 }
+function Add-TestChromebook($Id,$Serial,$Status,$ReportedMac) {
+    $SyncLab.google+=[pscustomobject]@{deviceId="g-$Id";serialNumber=$Serial;status=$Status;macAddress=$ReportedMac}
+    $cp=New-TestEndpoint $Id ("00:11:22:33:55:{0:X2}" -f $Id) $Serial Known
+    $cp.attributes['Google Device ID']="g-$Id"
+    $cp.attributes['Google Serial Number']=$Serial
+    $cp.attributes['Google Status']='ACTIVE'
+    $SyncLab.cp["$Id"]=$cp
+}
 function Reset-Lab {
     $global:SyncLab=@{
         ios=@(@{os='ios';deviceudid='uid-a';serial_number=' a100 ';wifi_mac_address='00-11-22-33-44-01';ethernet_mac_address='00:11:22:33:44:02';device_name='Tablet';device_type='tablet';model_name='iPad';device_model='iPad13,4';osversion='26.1';BuildVersion='ABC';ManagementStatus='Managed';status='Enrolled';tags=@('B','A');is_supervised=$true;is_deleted=$false;asset_tag='0012'})
@@ -210,6 +218,53 @@ try {
     Invoke-Lab @{Apply=$true} 'Failed during ClearPass execution'
     Assert-Test ($SyncLab.writes.Count -eq 1) 'Failed readback should halt immediately'
     Write-Host 'PASS conflicts, disabled endpoints, incomplete identity, duplicates, concurrency and failed readback'
+    Reset-Lab
+    # The active device still owns the adapter. Historical claims are diagnostic only.
+    Add-TestChromebook 5 D500 DISABLED '001122334404'
+    Add-TestChromebook 6 D600 DEPROVISIONED '001122334404'
+    Add-TestChromebook 7 D700 DEPROVISIONED ''
+    $SyncLab.cp.Remove('7')
+    Invoke-Lab @{ExportCsv=$true;CreateMissing=$true}
+    $csv=Get-ChildItem $logs -Filter '*.csv' | Sort-Object Name -Descending | Select-Object -First 1
+    $report=@(Import-Csv -LiteralPath $csv.FullName)
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'WouldMarkUnknown=2' -and $TestOutput -match 'ChromeOS ACTIVE .+SharedReportedMac=1 .+SharedMacReview=0') 'Preview should distinguish current and old MAC claims'
+    Assert-Test ($TestOutput -match 'ChromeOS DISABLED .+SharedReportedMac=1 .+WouldMarkUnknown=1' -and $TestOutput -match 'ChromeOS DEPROVISIONED .+SharedReportedMac=1 .+WouldMarkUnknown=1 .+InactiveWithoutEndpoint=1') 'Google status totals'
+    Assert-Test (@($report | Where-Object {$_.GoogleStatus -in 'DISABLED','DEPROVISIONED' -and $_.SharedReportedMac -eq 'True' -and $_.Action -eq 'WouldMarkUnknown'}).Count -eq 2) 'CSV must distinguish Google status from ClearPass status'
+    Invoke-Lab @{Apply=$true;Source='ChromeOS'}
+    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['6'].status -eq 'Known') 'No cleanup on a source-only run'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    Assert-Test ($SyncLab.cp['3'].status -eq 'Known' -and $SyncLab.cp['5'].status -eq 'Unknown' -and $SyncLab.cp['6'].status -eq 'Unknown' -and !$SyncLab.cp['99']) 'Retire verified inactive devices without affecting the active owner or creating absent records'
+    Assert-Test ($SyncLab.cp['5'].attributes.'Google Status' -eq 'DISABLED' -and $SyncLab.cp['6'].attributes.'Google Status' -eq 'DEPROVISIONED' -and $SyncLab.cp['6'].attributes.'Inventory Active' -eq 'false' -and $TestOutput -match 'VerifiedMarkUnknown=2') 'Verify both Google retirement statuses'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test (!$SyncLab.writes.Count) 'Already cleaned-up devices are idempotent'
+    Reset-Lab
+    Add-TestChromebook 5 D500 DISABLED '001122334404'
+    Add-TestChromebook 6 D600 DEPROVISIONED '001122334404'
+    Add-TestChromebook 7 D700 DEPROVISIONED ''
+    Add-TestChromebook 8 D800 DISABLED ''
+    Add-TestChromebook 9 D900 DEPROVISIONED ''
+    $SyncLab.cp['5'].attributes['Google Device ID']='different'
+    $SyncLab.cp['6'].attributes=@{'Serial Number'='D600'}
+    $SyncLab.cp['7'].status='Disabled'
+    $SyncLab.cp['8'].attributes['Action1SerialNumber']='OTHER'
+    $SyncLab.action+=[pscustomobject]@{id='a1-9';name='Managed';serial='D900';mac_addresses=@('00:11:22:33:55:09')}
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['6'].status -eq 'Known' -and $SyncLab.cp['7'].status -eq 'Disabled' -and $SyncLab.cp['8'].status -eq 'Known' -and $SyncLab.cp['9'].status -eq 'Known' -and $TestOutput -match 'Unverified ChromeOS ownership') 'Protect other owners, mismatches, manual disables and active co-management'
+    Reset-Lab
+    Add-TestChromebook 5 D500 ACTIVE '001122334404'
+    Add-TestChromebook 6 D600 DISABLED '001122334404'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.cp['3'].status -eq 'Unknown' -and $SyncLab.cp['6'].status -eq 'Unknown' -and $TestOutput -match 'ChromeOS ACTIVE .+SharedReportedMac=2 .+SharedMacReview=2') 'Shared current MACs still require review without blocking verified cleanup'
+    Reset-Lab
+    Add-TestChromebook 5 '' DEPROVISIONED '001122334404'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.cp['3'].status -eq 'Unknown' -and $SyncLab.cp['5'].status -eq 'Known' -and $TestOutput -match 'No usable serial.+GoogleStatus=DEPROVISIONED') 'An incomplete Google identity still reserves its MAC and reports its status'
+    Reset-Lab
+    Add-TestChromebook 5 D500 DISABLED '001122334404'
+    $SyncLab.google[0].macAddress='001122335505'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.cp['3'].status -eq 'Unknown' -and $SyncLab.cp['5'].status -eq 'Known' -and $TestOutput -match 'Conflicting serial') 'A current claim on another ClearPass primary MAC must block cleanup of that endpoint'
+    Write-Host 'PASS ChromeOS status reporting, historical MACs, verified retirement and active identity protections'
     Reset-Lab
     $SyncLab.FailMosyle=$true
     Invoke-Lab @{Apply=$true} 'Partial sync'

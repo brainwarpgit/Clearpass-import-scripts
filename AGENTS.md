@@ -65,7 +65,7 @@ is_deleted
 2. Compare `Serial Number`, `Mosyle serial_number`, `Action1SerialNumber`,
    `Google Serial Number`, their legacy aliases and `Inventory Serial Number`.
    Check the provider IDs as well. Merge agreeing rows from different sources.
-   Never resolve conflicting serials, shared MACs or multiple possible primary
+   Never resolve conflicting serials, shared current MACs or multiple possible primary
    endpoints by choosing the first row. Log them for manual review.
 3. Prefer a single verified serial match, including when a MAC is absent,
    invalid or changed. Update by endpoint ID and preserve `mac_address`. Keep
@@ -85,7 +85,17 @@ is_deleted
    when applicable. Defaults are three days of grace, a 20% drop threshold
    per inventory and ten writes per apply. Mark eligible devices `Unknown`
    and let ClearPass perform scheduled cleanup. Never write absence history during preview.
-6. Protect unrelated endpoints and local history. Treat state files, logs and
+6. Treat Google `DISABLED` and `DEPROVISIONED` as explicit inactivity. On a
+   complete, unfiltered run, mark a uniquely verified ChromeOS endpoint
+   `Unknown` for scheduled cleanup without an absence grace period. Require
+   matching Google serial and device ID, no identity conflict and all owners
+   explicitly inactive. Missing owners still require the absence checks above.
+   Preserve manually `Disabled` ClearPass endpoints. Never create an
+   inactive record. Keep historical ChromeOS MACs for reporting only. Retain
+   MAC reservations for incomplete identities. Log Google status separately
+   from ClearPass status. Include reported overlaps and current MAC conflicts
+   in the CSV and summarize both by Google status in the log.
+7. Protect unrelated endpoints and local history. Treat state files, logs and
    reports as private. Keep credentials, API bodies and bearer headers out of
    logs. Avoid running legacy jobs concurrently with the combined writer.
 
