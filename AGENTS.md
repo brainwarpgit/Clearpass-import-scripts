@@ -99,8 +99,15 @@ is_deleted
    when applicable. Defaults are three days of grace, a 20% drop threshold
    per inventory and ten writes per apply. Mark eligible devices `Unknown`
    and let ClearPass perform scheduled cleanup. Never write absence history during preview.
-6. Treat Google `DISABLED` and `DEPROVISIONED` as explicit inactivity. On a
-   complete, unfiltered run, mark a uniquely verified ChromeOS endpoint
+6. Skip Mac hardware identified by the GAM model for every Google status.
+   Log these as expected ChromeOS skips before indexing MACs, device IDs or
+   duplicate serials. Keep their Google records out of matching and cleanup,
+   including missing-device cleanup. Continue processing independent Mosyle
+   and Action1 records under the usual identity checks. Never use last sync
+   or enrollment age to limit eligibility for a provisioned device.
+   Treat Google `DISABLED` and `DEPROVISIONED` as explicit inactivity for
+   eligible ChromeOS hardware. On a complete, unfiltered run, mark a
+   uniquely verified ChromeOS endpoint
    `Unknown` for scheduled cleanup without an absence grace period. Require
    matching Google serial and device ID, no identity conflict and all owners
    explicitly inactive. Missing owners still require the absence checks above.

@@ -8,6 +8,13 @@ $idFields=@{Mosyle='Mosyle deviceudid';Action1='Action1EndpointId';ChromeOS='Goo
 $ownerSerial=@{Mosyle='Mosyle serial_number';Action1='Action1SerialNumber';ChromeOS='Google Serial Number'}
 $sourceOrder=@('Mosyle','ChromeOS','Action1')
 
+function Test-GoogleMacModel([string]$Model) {
+    # GAM can return either a product name or an Apple hardware identifier.
+    if (!$Model) { return $false }
+    $modelName=$Model.Trim() -replace '^Apple(?:\s+Computer)?(?:,?\s+Inc\.?)?\s+', ''
+    return $modelName -match '^(?:MacBook(?:\s*(?:Air|Pro))?|iMac(?:\s*Pro)?|Mac\s*(?:mini|Pro|Studio)|Macintosh|Mac(?=\d|$))(?=\d|\b)'
+}
+
 function Get-StoredOwners($Attributes) {
     $sources=@{}
     foreach ($k in $Attributes.Keys) {
@@ -38,6 +45,8 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
     $bad=@{}
     $macs=@{}
     $reserved=@{}
+    $excludedMacSerials=@{}
+    $excludedMacIds=@{}
     # Keep the reporting index independent from the addresses used for matching.
     $reported=@{}
     $Run.SharedReportedMac=@{}
@@ -52,6 +61,17 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
         $usable=0
         foreach ($row in $Collected[$source].Rows) {
             $sn=$row.Serial
+            # Keep excluded Google records out of ownership, duplicate and MAC
+            # indexes. Their presence only protects against false absence.
+            if ($source -eq 'ChromeOS' -and (Test-GoogleMacModel $row.Model)) {
+                if ($sn) { $excludedMacSerials[$sn]=$true }
+                if ($row.SourceId) { $excludedMacIds[$row.SourceId]=$true }
+                if (!$Run.Serial -or $Run.Serial -eq $sn) {
+                    Add-SyncResult -Run $Run -Source ChromeOS -Serial $sn -Action Skipped -Reason 'Mac hardware excluded from ChromeOS' `
+                        -DeviceName $row.Model -GoogleStatus $row.Attributes['Google Status'] -SourceId $row.SourceId
+                }
+                continue
+            }
             if ($row.SourceId) { Add-Claim $ids "$source|$($row.SourceId)" $sn $bad 'Source ID conflict' }
             foreach ($address in $row.Macs) {
                 Add-Claim $macs $address $sn $Run.SharedCurrentMac 'MAC claimed by multiple devices'
@@ -104,6 +124,12 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
             $sn=Get-SerialKey $attrs[$field]
             if ($sn) { $serials[$sn]=$true }
         }
+        # A Google-only Mac may have lost its serial in GAM or disappeared
+        # from that inventory entirely. Never age it out on that evidence.
+        $googleId=([string]$attrs['Google Device ID']).Trim()
+        if ($excludedMacIds[$googleId] -or ($attrs['Google Model'] -and (Test-GoogleMacModel $attrs['Google Model']))) {
+            foreach ($sn in $serials.Keys) { $excludedMacSerials[$sn]=$true }
+        }
         if ($ep.Mac) {
             if ($byMac.ContainsKey($ep.Mac)) {throw 'Duplicate ClearPass MAC.'}
             $byMac[$ep.Mac]=$ep
@@ -133,7 +159,8 @@ function Get-InventoryIndex($Run,$Collected,$Endpoints) {
             foreach ($sn in $claims.Keys) { $bad[$sn]="Conflicting serial, source ID or MAC on ClearPass ID $($ep.Id)" }
         }
     }
-    return @{Devices=$groups;Repeats=$repeats;Conflicts=$bad;BySerial=$bySerial;ByMac=$byMac;ById=$byId;Macs=$macs;Ids=$ids;Reserved=$reserved}
+    return @{Devices=$groups;Repeats=$repeats;Conflicts=$bad;BySerial=$bySerial;ByMac=$byMac;ById=$byId;Macs=$macs;Ids=$ids;Reserved=$reserved
+        ExcludedMacSerials=$excludedMacSerials}
 }
 
 function Test-ConfirmedCoManagement($Group,$Endpoint,$Index) {
@@ -325,6 +352,7 @@ function New-InventoryJob($Endpoint,$Serial,$Source,$Mac,$Goal,$Wanted,$Reason,$
 function Get-InactiveJob($Run,$Index,$Group,$Serial,$Endpoint,$History,$Collected,$Config) {
     $a=$Endpoint.Attributes
     $owners=@(Get-StoredOwners $a)
+    if (!$Group.ChromeOS -and $Index.ExcludedMacSerials[$Serial] -and 'ChromeOS' -in $owners) { return }
     if ($Group.ChromeOS -and 'ChromeOS' -notin $owners) {
         Add-SyncResult $Run ChromeOS $Serial Review 'Unverified ChromeOS ownership' $Endpoint '' '' $Endpoint.Mac
         return
@@ -410,6 +438,17 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
         $possible=@{}
         $createMacs=@()
         $serialRows=$idx.BySerial[$sn]
+        if ($idx.ExcludedMacSerials[$sn] -and !$group.ChromeOS) {
+            # A skipped Google record cannot establish presence or absence
+            # for an endpoint managed solely by Mosyle or Action1.
+            $hasGoogleOwner=$false
+            foreach ($ep in $serialRows) {
+                if ('ChromeOS' -notin (Get-StoredOwners $ep.Attributes)) {continue}
+                $hasGoogleOwner=$true
+                if ($History.Entries[$ep.Id]) { $History.Entries[$ep.Id].Since='' }
+            }
+            if ($hasGoogleOwner -and !$group.Count) { continue }
+        }
         $extra=$idx.Repeats[$sn]
         if ($extra) {
             $issues=@()

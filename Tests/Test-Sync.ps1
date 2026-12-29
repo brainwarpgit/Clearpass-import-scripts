@@ -460,6 +460,63 @@ try {
     Assert-Test ($SyncLab.cp['3'].status -eq 'Unknown' -and $SyncLab.cp['5'].status -eq 'Known' -and $TestOutput -match 'Conflicting serial') 'A current claim on another ClearPass primary MAC must block cleanup of that endpoint'
     Write-Host 'PASS ChromeOS status reporting, historical MACs, verified retirement and active identity protections'
     Reset-Lab
+    # Apple hardware in GAM is outside ChromeOS scope, even when the Google
+    # serial or adapter also occurs in a supported inventory.
+    $SyncLab.google[0] | Add-Member NoteProperty lastSync '2001-01-01T00:00:00Z'
+    $SyncLab.google+=@(
+        [pscustomobject]@{deviceId='g-mac1';serialNumber='B200';status='DEPROVISIONED';model='Apple Inc. MacBookAir9,1';macAddress='001122334403'}
+        [pscustomobject]@{deviceId='g-mac2';serialNumber='NEW-MAC';status='ACTIVE';model=' Apple Inc. iMac19,2 ';macAddress='001122335579'}
+        [pscustomobject]@{deviceId='g-mac3';serialNumber='OTHER-MAC';status='ACTIVE';model='Mac mini';macAddress='001122334404'}
+        [pscustomobject]@{deviceId='g-mac4';serialNumber='PC400';status='ACTIVE';model='Mac14,7';macAddress='001122335580'}
+    )
+    $SyncLab.action+=[pscustomobject]@{id='pc-4';name='Laptop';serial='PC400';mac_addresses=@('00:11:22:33:55:81')}
+    $SyncLab.cp['5']=New-TestEndpoint 5 '00:11:22:33:55:81' 'PC400'
+    Invoke-Lab @{CreateMissing=$true;ExportCsv=$true}
+    $csv=Get-ChildItem $logs -Filter '*.csv' | Sort-Object Name -Descending | Select-Object -First 1
+    $report=@(Import-Csv -LiteralPath $csv.FullName)
+    $excluded=@($report | Where-Object Reason -eq 'Mac hardware excluded from ChromeOS')
+    Assert-Test ($excluded.Count -eq 4 -and @($excluded | Where-Object {$_.Action -ne 'Skipped' -or $_.Sources -ne 'ChromeOS' -or !$_.GoogleStatus -or !$_.SourceId -or $_.DuplicateSerial -ne 'False'}).Count -eq 0) 'Log each Google Mac as an expected skip with its original status and ID'
+    Assert-Test ($TestOutput -match 'Warnings=0' -and $TestOutput -match 'WouldUpdate=4' -and $TestOutput -match 'SharedReportedMac=0' -and !($SyncLab.calls -match 'endpoint/mac-address/')) 'No Mac creation, duplicate group, warning or shared adapter claim from GAM'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    Assert-Test ($SyncLab.cp['2'].status -eq 'Known' -and $SyncLab.cp['2'].attributes.'Inventory Source' -eq 'Mosyle, Action1' -and !$SyncLab.cp['2'].attributes.'Google Device ID') 'Ignore deprovisioned Google Mac when other sources verify the device'
+    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['5'].attributes.'Inventory Source' -eq 'Action1' -and !$SyncLab.cp['5'].attributes.'Google Status') 'An active Google Mac must not block an independent Action1 match'
+    Assert-Test ($SyncLab.cp['3'].status -eq 'Known' -and !$SyncLab.cp['99'] -and $SyncLab.writes.Count -eq 4) 'Keep a provisioned Chromebook eligible regardless of last sync time'
+    Invoke-Lab @{Apply=$true;Source='ChromeOS';Serial='NEW-MAC';CreateMissing=$true}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Skipped=1' -and $TestOutput -notmatch 'OTHER-MAC') 'Respect the serial filter when logging excluded Macs'
+    $SyncLab.cp.Remove('3')
+    Invoke-Lab @{Apply=$true;Source='ChromeOS';Serial='C300';CreateMissing=$true}
+    Assert-Test ($SyncLab.cp['99'].status -eq 'Known' -and $SyncLab.cp['99'].attributes.'Google Serial Number' -eq 'C300') 'An old last sync must not prevent eligible Chromebook creation'
+    Reset-Lab
+    Add-TestChromebook 5 M500 ACTIVE '001122335505'
+    Add-TestChromebook 6 M600 ACTIVE '001122335506'
+    Add-TestChromebook 7 M700 ACTIVE '001122335507'
+    Invoke-Lab @{Apply=$true}
+    $SyncLab.google[1] | Add-Member NoteProperty model 'iMacPro1,1'
+    $SyncLab.google[2] | Add-Member NoteProperty model 'Apple MacBook Pro'
+    $SyncLab.google[3] | Add-Member NoteProperty model 'MacStudio'
+    $SyncLab.google[1].status='DISABLED'
+    $SyncLab.google[2].status='DEPROVISIONED'
+    $SyncLab.google[3].serialNumber=''
+    $SyncLab.cp['4'].attributes=@{'Google Model'='Apple Inc. Macmini8,1';'Google Device ID'='old';'Google Serial Number'='OLD-MAC'}
+    foreach ($pass in 1,2) {
+        Invoke-Lab @{Apply=$true;MissingGraceDays=0;MaxInventoryDropPercent=100}
+        Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Skipped=3' -and $TestOutput -notmatch 'missing observation|No verified prior membership') 'Excluded Macs must never trigger explicit retirement or start absence tracking'
+    }
+    Reset-Lab
+    $SyncLab.action[0].serial='WINDOWS'
+    $SyncLab.action[0].mac_addresses=@('00:11:22:33:55:90')
+    $SyncLab.google+=[pscustomobject]@{deviceId='g-old';serialNumber='B200';status='ACTIVE';model='MacBookAir8,1';macAddress='001122334403'}
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.cp['2'].attributes.'Inventory Source' -eq 'Mosyle' -and $SyncLab.cp['2'].status -eq 'Known') 'A Google Mac must leave sole ownership with Mosyle'
+    $SyncLab.mac[0].serial_number='OTHER'
+    $SyncLab.mac[0].deviceudid='uid-other'
+    $SyncLab.mac[0].wifi_mac_address='00:11:22:33:55:91'
+    Invoke-Lab @{Apply=$true;MissingGraceDays=0}
+    Assert-Test ($TestOutput -match 'First missing observation' -and $SyncLab.cp['2'].status -eq 'Known') 'An excluded Google Mac must not change the first Mosyle absence decision'
+    Invoke-Lab @{Apply=$true;MissingGraceDays=0}
+    Assert-Test ($SyncLab.cp['2'].status -eq 'Unknown') 'A skipped GAM row cannot override verified absence from the sole owner'
+    Write-Host 'PASS Google Mac exclusions, independent owners, absence protection and provisioned devices of any age'
+    Reset-Lab
     $SyncLab.FailMosyle=$true
     Invoke-Lab @{Apply=$true} 'Partial sync'
     Assert-Test ($SyncLab.cp['1'].status -eq 'Unknown' -and $SyncLab.writes.Count -eq 2 -and !(Get-ChildItem $stateDir -Filter '*.xml')) 'Mosyle failure isolation'

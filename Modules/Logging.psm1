@@ -7,7 +7,7 @@ function Write-SyncLog($Run, [string]$Text, [string]$Level='INFO') {
 }
 
 function Add-SyncResult($Run, $Source, $Serial, $Action, $Reason, $Endpoint, $Fields, $DeviceName, $Mac, $GoogleStatus, $SourceId, [bool]$DuplicateSerial=$false, $AdapterRole, $PrimaryEndpointId) {
-    if ($Serial -and !$DuplicateSerial) { $GoogleStatus=$Run.GoogleStatus[$Serial] }
+    if ($Serial -and !$DuplicateSerial -and !$GoogleStatus) { $GoogleStatus=$Run.GoogleStatus[$Serial] }
     $sourceText=if ($SourceId) { " | SourceId=$SourceId" } else { '' }
     if ($AdapterRole) { $sourceText+=" | AdapterRole=$AdapterRole | PrimaryEndpointId=$PrimaryEndpointId" }
     $shared=$null
@@ -30,7 +30,8 @@ function Add-SyncResult($Run, $Source, $Serial, $Action, $Reason, $Endpoint, $Fi
     }
     $Run.Results.Add($row)
     if ($Run.FullLog -or $Run.Serial -or $Action -ne 'Unchanged') {
-        $level = if ($Action -in 'Review','Limit','Skipped','Failed' -and $Reason -ne 'Inactive without an existing endpoint') {'WARN'} else {'INFO'}
+        $expectedSkip=$Reason -in 'Inactive without an existing endpoint','Mac hardware excluded from ChromeOS'
+        $level = if ($Action -in 'Review','Limit','Skipped','Failed' -and !$expectedSkip) {'WARN'} else {'INFO'}
         Write-SyncLog $Run "$Action | $Source | Serial=$Serial | Name=$DeviceName | ID=$($row.EndpointId) | MAC=$Mac | $Reason | $Fields$googleText$sourceText" $level
     }
 }

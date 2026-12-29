@@ -81,7 +81,14 @@ using an environment override.
   `-InventoryReportId` supplies additional descriptive data. Report-only and
   detail-only addresses never supply a new endpoint's primary MAC.
 - GAM 7 queries provisioned, disabled and deprovisioned ChromeOS devices and
-  preserves the existing `Google ` attributes. Only `ACTIVE` is active.
+  preserves the existing `Google ` attributes. Mac hardware identified by the
+  Google model is logged as `Skipped` with reason `Mac hardware excluded from ChromeOS`
+  for every Google status. Those records cannot supply a MAC, block a match
+  as a duplicate, or trigger cleanup. Mosyle and Action1 can still manage
+  the same Mac under the normal identity checks.
+- For supported ChromeOS hardware, only Google `ACTIVE` is active. Eligibility
+  is independent of the last sync and enrollment dates. Missing-device grace
+  applies only to inventory absence.
   For `DISABLED` and `DEPROVISIONED`, a full run checks the Google serial and
   device ID against a unique ClearPass endpoint. When all owners explicitly
   report inactivity and identity checks pass, it proposes `WouldMarkUnknown`
