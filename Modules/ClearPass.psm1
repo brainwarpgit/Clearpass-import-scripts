@@ -1,0 +1,198 @@
+#requires -Version 5.1
+foreach ($dependency in 'Device','Logging','Transport') {
+    Import-Module (Join-Path $PSScriptRoot "$dependency.psm1") -Scope Local
+}
+
+function Connect-SyncClearPass($Run,$Config) {
+    $base=Get-SyncBaseUrl $Config.ClearPassBaseUrl
+    if ($base -notmatch '/api$') { $base+='/api' }
+    $token=([string]$Config.ClearPassAccessToken -replace '^Bearer\s+','').Trim()
+    if (!$token) {
+        if (!$Config.ClearPassClientId -or !$Config.ClearPassClientSecret) {throw 'Missing ClearPass credentials.'}
+        $body=@{grant_type='client_credentials';client_id=$Config.ClearPassClientId;client_secret=$Config.ClearPassClientSecret}
+        $auth=Invoke-SyncRequest $Run "$base/oauth" POST @{Accept='application/json'} $body
+        $token=$auth.access_token
+        if (!$token) {throw 'Missing ClearPass access token.'}
+    }
+    return @{Base=$base;Headers=@{Authorization="Bearer $token";Accept='application/json'}}
+}
+
+function ConvertFrom-ClearPassRow($Row) {
+    if ("$($Row.id)" -notmatch '^[1-9][0-9]*$' -or !$Row.PSObject.Properties['mac_address'] -or
+        !$Row.status -or !$Row.PSObject.Properties['attributes'] -or $Row.error -or $Row.errors) {
+        throw 'Incomplete ClearPass endpoint.'
+    }
+    $attrs=@{}
+    if ($null -ne $Row.attributes -and !($Row.attributes -is [array] -and !$Row.attributes.Count)) {
+        if ($Row.attributes -isnot [pscustomobject]) {throw 'Invalid endpoint attribute format.'}
+        foreach ($p in $Row.attributes.PSObject.Properties) { $attrs[$p.Name]=$p.Value }
+    }
+    [pscustomobject]@{
+        Id=[string]$Row.id; Status=[string]$Row.status; Mac=(ConvertTo-SyncMac $Row.mac_address)
+        RawMac=[string]$Row.mac_address; Attributes=$attrs
+    }
+}
+
+function Get-ClearPassRecord($Run,$Connection,$Id) {
+    $value=Invoke-SyncRequest $Run "$($Connection.Base)/endpoint/$Id" GET $Connection.Headers
+    $record=ConvertFrom-ClearPassRow $value
+    if ($record.Id -ne "$Id") {throw 'ClearPass endpoint ID changed.'}
+    return $record
+}
+
+function Get-ClearPassInventory($Run,$Connection) {
+    $data=[Collections.Generic.List[object]]::new()
+    $seen=@{}
+    $offset=0
+    $limit=100
+    $expected=$null
+    do {
+        $uri="$($Connection.Base)/endpoint?filter=%7B%7D&sort=%2Bid&offset=$offset&limit=$limit&calculate_count=false"
+        $page=Invoke-SyncRequest $Run $uri GET $Connection.Headers
+        $next=$false
+        if ($page -is [array]) { $items=$page }
+        else {
+            if (!$page -or $page.error -or $page.errors -or "$($page.status)" -match '^[45]\d\d$') {throw 'ClearPass list failed.'}
+            $next=[bool]$page._links.next.href
+            if ("$($page.total)" -match '^[1-9]\d*$') {
+                if ($null -ne $expected -and $expected -ne [int]$page.total) {throw 'ClearPass total changed.'}
+                $expected=[int]$page.total
+            }
+            if ($page._embedded.items -is [array]) { $items=$page._embedded.items }
+            elseif ($page.items -is [array]) { $items=$page.items }
+            elseif ($page._embedded.endpoints -is [array]) { $items=$page._embedded.endpoints }
+            else { throw 'Invalid ClearPass inventory envelope.' }
+        }
+        if ($next -and !$items.Count) { throw 'Empty ClearPass continuation.' }
+        foreach ($item in $items) {
+            $id=[string]$item.id
+            if ($id -notmatch '^[1-9][0-9]*$' -or $seen.ContainsKey($id)) {throw 'Missing or repeated ClearPass ID.'}
+            $seen[$id]=$true
+            if (!$item.PSObject.Properties['attributes'] -or !$item.PSObject.Properties['mac_address'] -or !$item.status) {
+                $record=Get-ClearPassRecord $Run $Connection $id
+            } else { $record=ConvertFrom-ClearPassRow $item }
+            $data.Add($record)
+        }
+        $offset=$data.Count
+        if ($offset -gt 2000000) {throw 'ClearPass scan limit exceeded.'}
+        if ($expected -and $expected -eq $offset -and !$next) {break}
+        if ($offset % 2000 -eq 0) {Write-SyncLog $Run "ClearPass endpoints read=$offset"}
+    } while ($next -or $items.Count -ge $limit)
+    if ($expected -and $expected -ne $offset) {throw 'Incomplete ClearPass inventory.'}
+    if (!$data.Count) {throw 'Empty ClearPass inventory. Verify API visibility.'}
+    $Run.EndpointCount=$data.Count
+    Write-SyncLog $Run "Completed shared ClearPass scan. Endpoints=$($data.Count)"
+    return ,$data.ToArray()
+}
+
+function Get-ClearPassDelta($Existing,$Wanted) {
+    $delta=@{}
+    foreach ($name in $Wanted.Keys) {
+        $old=([string]$Existing[$name]).Trim()
+        $new=([string]$Wanted[$name]).Trim()
+        if (!$new -or $new -match '--For-Delete--' -or $new.Length -gt 1000) { throw 'Invalid proposed endpoint attribute.' }
+        if ($old -ceq $new) { continue }
+        if ($name -eq 'Action1OsBuild' -and $new -match '^\d{4,6}$' -and $old.StartsWith("$new.")) {continue}
+        if ($new -in 'true','false' -and $old -eq $new) {continue}
+        if ($name -in 'Mosyle wifi_mac_address','Mosyle ethernet_mac_address','Google MAC','Google ethernetMacAddress','Google ethernetMacAddress0') {
+            if ((ConvertTo-SyncMac $new) -and (ConvertTo-SyncMac $new) -eq (ConvertTo-SyncMac $old)) {continue}
+        }
+        $delta[$name]=$new
+    }
+    return $delta
+}
+
+function Test-SameSnapshot($Old,$Fresh) {
+    if ($Fresh.Status -ne $Old.Status -or $Fresh.RawMac -ne $Old.RawMac -or $Fresh.Attributes.Count -ne $Old.Attributes.Count) { return $false }
+    foreach ($k in $Old.Attributes.Keys) {
+        if (!$Fresh.Attributes.ContainsKey($k) -or [string]$Old.Attributes[$k] -cne [string]$Fresh.Attributes[$k]) {return $false}
+    }
+    return $true
+}
+
+function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
+    $seen=@{}
+    foreach ($job in ($Plan | Sort-Object Priority,Serial)) {
+        $endpoint=$job.Endpoint
+        $old=@{}
+        if ($endpoint) {
+            if ($seen[$endpoint.Id]) {throw 'Duplicate update target in plan.'}
+            $seen[$endpoint.Id]=$true
+            $old=$endpoint.Attributes
+        }
+        $delta=Get-ClearPassDelta $old $job.Wanted
+        $body=@{}
+        if ($delta.Count) { $body.attributes=$delta }
+        if ($job.Goal -ne $endpoint.Status) { $body.status=$job.Goal }
+        $operation=if (!$endpoint) {'Create'} elseif ($job.Goal -eq 'Unknown' -and $body.status) {'MarkUnknown'} else {'Update'}
+        $keys=@($delta.Keys | Sort-Object)
+        if ($body.status) { $keys+="status=$($job.Goal)" }
+        $report=@{Run=$Run;Source=$job.Source;Serial=$job.Serial;Reason=$job.Reason;Endpoint=$endpoint;Mac=$job.Mac;DeviceName=$job.Name;Fields=($keys -join ', ')}
+        if (!$body.Count) {
+            Add-SyncResult @report -Action Unchanged
+            $job.Verified=$endpoint
+            continue
+        }
+        if ($Run.Apply -and $Run.Writes -ge $Run.MaxPatches) {
+            $Run.Limited=$true
+            Add-SyncResult @report -Action Limit
+            continue
+        }
+        $base="$($Connection.Base)/endpoint"
+        try {
+            if (!$endpoint) {
+                $byMac="$base/mac-address/$([uri]::EscapeDataString($job.Mac))"
+                $available=$false
+                try { $null=Invoke-SyncRequest $Run $byMac GET $Connection.Headers }
+                catch { if ([int]$_.Exception.Response.StatusCode -ne 404) {throw}; $available=$true }
+                if (!$available) {
+                    $report.Reason='MAC appeared during scan'
+                    Add-SyncResult @report -Action Review
+                    continue
+                }
+                $body.mac_address=$job.Mac
+            }
+            if (!$Run.Apply) { Add-SyncResult @report -Action "Would$operation"; continue }
+            if ($endpoint) {
+                $fresh=Get-ClearPassRecord $Run $Connection $endpoint.Id
+                if (!(Test-SameSnapshot $endpoint $fresh)) {
+                    $report.Reason='Endpoint changed during sync'
+                    Add-SyncResult @report -Action Review
+                    continue
+                }
+            }
+            $Run.Writes++
+            if ($endpoint) {
+                $null=Invoke-SyncRequest $Run "$base/$($endpoint.Id)" PATCH $Connection.Headers $body -Raw
+                $after=Get-ClearPassRecord $Run $Connection $endpoint.Id
+                if ($after.RawMac -ne $endpoint.RawMac) {throw 'Endpoint MAC changed.'}
+                foreach ($k in $old.Keys) {
+                    if (!$after.Attributes.ContainsKey($k) -or (!$delta.ContainsKey($k) -and [string]$after.Attributes[$k] -cne [string]$old[$k])) {
+                        throw 'An unrelated attribute changed during the write.'
+                    }
+                }
+            } else {
+                $null=Invoke-SyncRequest $Run $base POST $Connection.Headers $body -Raw
+                $after=ConvertFrom-ClearPassRow (Invoke-SyncRequest $Run $byMac GET $Connection.Headers)
+                if ($after.Mac -ne $job.Mac) {throw 'New endpoint MAC mismatch.'}
+            }
+            # Also reject a serial introduced concurrently or by a server-side rule.
+            foreach ($field in 'Serial Number','Inventory Serial Number','Mosyle serial_number','Action1SerialNumber','Action1 Serial Number','Google Serial Number','GoogleSerialNumber') {
+                $actual=Get-SerialKey $after.Attributes[$field]
+                if ($actual -and $actual -ne $job.Serial) {throw 'Unexpected serial on readback.'}
+            }
+            if ($after.Status -ne $job.Goal -or (Get-ClearPassDelta $after.Attributes $job.Wanted).Count) {
+                throw 'ClearPass verification mismatch.'
+            }
+            $job.Verified=$after
+            if (!$endpoint) { $report.Endpoint=[pscustomobject]@{Id=$after.Id;Status=''} }
+            Add-SyncResult @report -Action "Verified$operation"
+            if ($DelayMs) {Start-Sleep -Milliseconds $DelayMs}
+        } catch {
+            $report.Reason="Check $operation and readback before retrying"
+            Add-SyncResult @report -Action Failed
+            throw
+        }
+    }
+}
+Export-ModuleMember -Function Connect-SyncClearPass,Get-ClearPassInventory,Invoke-ClearPassPlan

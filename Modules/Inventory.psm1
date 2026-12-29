@@ -1,0 +1,334 @@
+#requires -Version 5.1
+foreach ($dependency in 'Device','Logging','Action1') {
+    Import-Module (Join-Path $PSScriptRoot "$dependency.psm1") -Scope Local
+}
+
+$serialFields=@('Serial Number','Mosyle serial_number','Action1SerialNumber','Action1 Serial Number','Google Serial Number','GoogleSerialNumber','Inventory Serial Number')
+$idFields=@{Mosyle='Mosyle deviceudid';Action1='Action1EndpointId';ChromeOS='Google Device ID'}
+$ownerSerial=@{Mosyle='Mosyle serial_number';Action1='Action1SerialNumber';ChromeOS='Google Serial Number'}
+$sourceOrder=@('Mosyle','ChromeOS','Action1')
+
+function Get-StoredOwners($Attributes) {
+    $sources=@{}
+    foreach ($k in $Attributes.Keys) {
+        if (![string]$Attributes[$k]) {continue}
+        if ($k -match '^Mosyle ') {$sources.Mosyle=$true}
+        if ($k -match '^Action1') {$sources.Action1=$true}
+        if ($k -match '^(Google|ChromeOS)') {$sources.ChromeOS=$true}
+    }
+    $label="$($Attributes.Source) $($Attributes['Inventory Source'])"
+    if ($label -match 'Mosyle') {$sources.Mosyle=$true}
+    if ($label -match 'Action1') {$sources.Action1=$true}
+    if ($label -match 'Google|ChromeOS') {$sources.ChromeOS=$true}
+    return $sources.Keys
+}
+
+function Add-Claim($Table,$Key,$Serial,$Conflicts,$Reason) {
+    if (!$Key) {return}
+    if ($Table.ContainsKey($Key) -and (!$Serial -or $Table[$Key] -ne $Serial)) {
+        if ($Table[$Key]) {$Conflicts[$Table[$Key]]=$Reason}
+        if ($Serial) {$Conflicts[$Serial]=$Reason}
+        $Table[$Key]=''
+    } else { $Table[$Key]=$Serial }
+}
+
+function Get-InventoryIndex($Run,$Collected,$Endpoints) {
+    $groups=@{}
+    $bad=@{}
+    $macs=@{}
+    $ids=@{}
+    $bySerial=@{}
+    $byMac=@{}
+    $byId=@{}
+    foreach ($source in $sourceOrder) {
+        if (!$Collected.ContainsKey($source)) {continue}
+        $usable=0
+        foreach ($row in $Collected[$source].Rows) {
+            $sn=$row.Serial
+            if ($row.SourceId) { Add-Claim $ids "$source|$($row.SourceId)" $sn $bad 'Source ID conflict' }
+            foreach ($address in $row.Macs) { Add-Claim $macs $address $sn $bad 'MAC claimed by multiple devices' }
+            if (!$sn) {
+                Add-SyncResult $Run $source '' Skipped "No usable serial. Source ID=$($row.SourceId)" $null '' $row.Name ($row.Macs -join ',')
+                # A stable ID protects the matching old row even without a serial.
+                if (!$row.SourceId) { $Run.AllowAbsence=$false }
+                continue
+            }
+            if ($row.State -ne 'Review') { $usable++ }
+            if (!$groups[$sn]) { $groups[$sn]=@{} }
+            if ($groups[$sn][$source]) { $bad[$sn]="Duplicate serial in $source" }
+            if ($row.State -eq 'Review') { $bad[$sn]="Incomplete $source identity or state"; $Run.AllowAbsence=$false }
+            $groups[$sn][$source]=$row
+        }
+        if (!$usable) {
+            $Run.AllowAbsence=$false
+            $Run.AllowDeactivation=$false
+            Write-SyncLog $Run "$source returned no usable identities. Deactivation suspended." WARN
+        }
+    }
+
+    foreach ($ep in $Endpoints) {
+        $attrs=$ep.Attributes
+        $serials=@{}
+        foreach ($field in $serialFields) {
+            $sn=Get-SerialKey $attrs[$field]
+            if ($sn) { $serials[$sn]=$true }
+        }
+        if ($ep.Mac) {
+            if ($byMac.ContainsKey($ep.Mac)) {throw 'Duplicate ClearPass MAC.'}
+            $byMac[$ep.Mac]=$ep
+        }
+        $claims=@{}
+        foreach ($sn in $serials.Keys) {
+            if (!$bySerial.ContainsKey($sn)) { $bySerial[$sn]=[Collections.Generic.List[object]]::new() }
+            $bySerial[$sn].Add($ep)
+            $claims[$sn]=$true
+        }
+        if ($ep.Mac -and $macs.ContainsKey($ep.Mac)) {
+            if ($macs[$ep.Mac]) { $claims[$macs[$ep.Mac]]=$true }
+            else { foreach ($sn in $serials.Keys) {$bad[$sn]='Shared or unverified MAC'} }
+        }
+        foreach ($source in $sourceOrder) {
+            $id=([string]$attrs[$idFields[$source]]).Trim()
+            if (!$id) {continue}
+            $key="$source|$id"
+            if ($ids.ContainsKey($key)) {
+                if ($ids[$key]) { $claims[$ids[$key]]=$true }
+                else { foreach ($sn in $serials.Keys) { $bad[$sn]='Protected source ID without serial' } }
+            }
+            if (!$byId[$key]) { $byId[$key]=[Collections.Generic.List[object]]::new() }
+            $byId[$key].Add($ep)
+        }
+        if ($claims.Count -gt 1) {
+            foreach ($sn in $claims.Keys) { $bad[$sn]="Conflicting serial, source ID or MAC on ClearPass ID $($ep.Id)" }
+        }
+    }
+    return @{Devices=$groups;Conflicts=$bad;BySerial=$bySerial;ByMac=$byMac;ById=$byId;Macs=$macs;Ids=$ids}
+}
+
+function Get-InventoryAttributes($Run,$Group,$Endpoint) {
+    $wanted=@{}
+    $active=@()
+    $values=[ordered]@{'Device Name'='Name';'Device Model'='Model';OS='OS';'OS Version'='Version';'Asset Tag'='AssetTag'}
+    foreach ($source in $sourceOrder) {
+        $row=$Group[$source]
+        if (!$row) {continue}
+        if ($row.State -eq 'Inactive') {
+            # Do not attach a previously unrelated inactive identity to this endpoint.
+            if ($Endpoint -and $Endpoint.Attributes[$idFields[$source]] -ceq $row.SourceId) {
+                if ($source -eq 'Mosyle') { $wanted['Mosyle is_deleted']='true' }
+                if ($source -eq 'ChromeOS') { $wanted['Google Status']=$row.Attributes['Google Status'] }
+            }
+            continue
+        }
+        $active+=$source
+        foreach ($key in $row.Attributes.Keys) { $wanted[$key]=$row.Attributes[$key] }
+        if (!$Run.LegacyOnly) {
+            foreach ($key in $values.Keys) {
+                $property=$values[$key]
+                if (!$wanted["Inventory $key"] -and $row.$property) { $wanted["Inventory $key"]=$row.$property }
+            }
+        }
+    }
+    if (!$Run.LegacyOnly) {
+        $wanted['Inventory Serial Number']=$Group[$active[0]].Serial
+        $wanted['Inventory Active']='true'
+        if ($Run.AllSources -or !$Endpoint -or !$Endpoint.Attributes['Inventory Source']) {
+            $wanted['Inventory Source']=$active -join ', '
+        }
+    }
+    return $wanted
+}
+
+function Get-EndpointConflict($Index,$Group,$Serial,$Endpoint) {
+    if ($Endpoint.Status -notin 'Known','Unknown') { return "Protected status $($Endpoint.Status)" }
+    if ($Endpoint.Mac -and $Index.Macs.ContainsKey($Endpoint.Mac) -and $Index.Macs[$Endpoint.Mac] -ne $Serial) {
+        return 'Endpoint MAC conflict'
+    }
+    foreach ($source in $sourceOrder) {
+        $id=([string]$Endpoint.Attributes[$idFields[$source]]).Trim()
+        if (!$id) {continue}
+        $key="$source|$id"
+        if (($Group[$source] -and $Group[$source].SourceId -cne $id) -or
+            ($Index.Ids.ContainsKey($key) -and $Index.Ids[$key] -ne $Serial)) { return "$source ID conflict" }
+    }
+    return ''
+}
+
+function Get-EndpointFingerprint($Endpoint,$Serial) {
+    $a=$Endpoint.Attributes
+    return "$Serial|$($Endpoint.RawMac)|$($a.'Mosyle deviceudid')|$($a.Action1EndpointId)|$($a.'Google Device ID')"
+}
+
+function New-InventoryJob($Endpoint,$Serial,$Source,$Mac,$Goal,$Wanted,$Reason,$Name,$Priority) {
+    [pscustomobject]@{Endpoint=$Endpoint;Serial=$Serial;Source=$Source;Mac=$Mac;Goal=$Goal;Wanted=$Wanted
+        Reason=$Reason;Name=$Name;Priority=$Priority;Verified=$null}
+}
+
+function Get-InactiveJob($Run,$Index,$Group,$Serial,$Endpoint,$History,$Collected,$Config) {
+    $a=$Endpoint.Attributes
+    $owners=@(Get-StoredOwners $a)
+    if (!$owners.Count) {return}
+    $label=($owners | Sort-Object) -join ', '
+    $reason=''
+    $absent=@()
+    $wanted=@{}
+    foreach ($src in $owners) {
+        $id=([string]$a[$idFields[$src]]).Trim()
+        if (!$id -or (Get-SerialKey $a[$ownerSerial[$src]]) -ne $Serial -or
+            ($src -eq 'Mosyle' -and $a.'Mosyle os' -notin 'ios','mac')) {
+            $reason='Unverified source ownership'
+            break
+        }
+        $row=$Group[$src]
+        if (!$row -and $Index.Ids.ContainsKey("$src|$id")) {
+            $reason='Present source ID cannot be reconciled'
+            break
+        }
+        if (!$row) { $absent+=$src }
+        elseif ($row.State -ne 'Inactive' -or $id -cne $row.SourceId -or
+            ($src -eq 'Mosyle' -and $row.Attributes['Mosyle os'] -ne $a.'Mosyle os')) {
+            $reason='Unverified inactive identity'
+            break
+        }
+        if ($src -eq 'Mosyle') { $wanted['Mosyle is_deleted']='true' }
+        if ($src -eq 'Action1') { $wanted.Action1IsDeleted='true' }
+        if ($src -eq 'ChromeOS' -and $row) { $wanted['Google Status']=$row.Attributes['Google Status'] }
+    }
+    if (!$Run.AllowDeactivation) { $reason='Inactive changes suspended for partial or filtered run' }
+    if (!$reason -and $absent.Count) {
+        $previous=$History.Entries[$Endpoint.Id]
+        if (!$Run.AllowAbsence) { $reason='Missing-device processing suspended' }
+        elseif (!$previous -or $previous.Key -cne (Get-EndpointFingerprint $Endpoint $Serial)) { $reason='No verified prior membership' }
+        else {
+            if (!$previous.Since) {
+                $previous.Since=$Run.Now.ToString('o')
+                $reason='First missing observation'
+            } elseif (($Run.Now - [datetime]::ParseExact($previous.Since,'o',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::RoundtripKind)).TotalDays -lt $Run.GraceDays) {
+                $reason='Within missing-device grace period'
+            } elseif ('Action1' -in $absent) {
+                try {
+                    if (!(Test-Action1Removal $Run $Config $Collected.Action1.Session $a.Action1EndpointId $Run.Action1Delay)) {
+                        $reason='Action1 still returns this endpoint ID'
+                        $previous.Since=''
+                    }
+                } catch {
+                    $Run.Failed+='Action1 removal check'
+                    $Run.AllowAbsence=$false
+                    $Run.AllowDeactivation=$false
+                    $reason='Action1 removal check failed'
+                    Write-SyncLog $Run 'Action1 ID lookup failed. Suspending all deactivations.' WARN
+                }
+            }
+        }
+    }
+    if ($reason) {
+        if ($Endpoint.Status -ne 'Unknown' -or $Group.Count) { Add-SyncResult $Run $label $Serial Review $reason $Endpoint '' '' $Endpoint.Mac }
+        return
+    }
+    if (!$Run.LegacyOnly) { $wanted['Inventory Active']='false' }
+    $reason=if ($absent.Count) {'Confirmed missing after grace period'} else {'Explicitly inactive'}
+    New-InventoryJob $Endpoint $Serial $label $Endpoint.Mac Unknown $wanted $reason '' 0
+}
+
+function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
+    $idx=Get-InventoryIndex $Run $Collected $Endpoints
+    $plan=[Collections.Generic.List[object]]::new()
+    $keys=@{}
+    foreach ($s in $idx.Devices.Keys) { $keys[$s]=$true }
+    foreach ($s in $idx.BySerial.Keys) { $keys[$s]=$true }
+    foreach ($sn in $keys.Keys) {
+        if ($Run.Serial -and $sn -ne $Run.Serial) {continue}
+        $group=$idx.Devices[$sn]
+        if (!$group) { $group=@{} }
+        $sources=($group.Keys | Sort-Object) -join ', '
+        $active=@()
+        $possible=@{}
+        $createMacs=@()
+        $serialRows=$idx.BySerial[$sn]
+        $retired=$false
+        foreach ($ep in $serialRows) {
+            if ($ep.Attributes['Mosyle MAC retired'] -in 'true','1') { $retired=$true; continue }
+            $possible[$ep.Id]=$ep
+        }
+        $reason=$idx.Conflicts[$sn]
+        foreach ($src in $sourceOrder) {
+            $row=$group[$src]
+            if (!$row) {continue}
+            if ($row.State -eq 'Active') {
+                $active+=$row
+                if ($src -eq 'Action1') { $createMacs+=@($row.CreateMacs) }
+                else { $createMacs+=$row.Macs }
+            }
+            foreach ($m in $row.Macs) {
+                $ep=$idx.ByMac[$m]
+                if (!$ep) {continue}
+                # An inactive adapter cannot establish a new link to an unrelated row.
+                if ($row.State -ne 'Active' -and !$possible[$ep.Id]) {
+                    if ($active.Count -or $group.Count -gt 1) { $reason='Inactive adapter points to another endpoint' }
+                    continue
+                }
+                if ($ep.Attributes['Mosyle MAC retired'] -in 'true','1') { $retired=$true; continue }
+                $possible[$ep.Id]=$ep
+            }
+            foreach ($ep in $idx.ById["$src|$($row.SourceId)"]) {
+                if (!$possible[$ep.Id] -and $ep.Attributes['Mosyle MAC retired'] -notin 'true','1') { $reason="Unresolved $src ID match" }
+            }
+        }
+        if (!$group.Count -and !$possible.Count) {continue}
+        if ($possible.Count -gt 1) { $reason="Multiple ClearPass endpoints: $(($possible.Keys | Sort-Object) -join ', ')" }
+        if (!$possible.Count -and $retired) { $reason='Only retired matches' }
+        $ep=$null
+        if ($possible.Count -eq 1) {
+            $ep=@($possible.Values)[0]
+            if (!$reason) { $reason=Get-EndpointConflict $idx $group $sn $ep }
+        }
+        if (!$group.Count -and !$idx.Conflicts[$sn]) {
+            if (!$ep -or !(Get-StoredOwners $ep.Attributes)) {continue}
+        }
+        $name=($active | Where-Object Name | Select-Object -First 1).Name
+        if ($reason) {
+            Add-SyncResult $Run $sources $sn Review $reason $ep '' $name $ep.Mac
+            continue
+        }
+        if ($active.Count -and $ep -and $History.Entries[$ep.Id]) {
+            # Reset pending absence even if this update later reaches the write cap.
+            $History.Entries[$ep.Id].Since=''
+        }
+        if (!$active.Count) {
+            if ($ep) {
+                $inactive=Get-InactiveJob $Run $idx $group $sn $ep $History $Collected $Config
+                if ($inactive) { $plan.Add($inactive) }
+            } elseif ($group.Count) { Add-SyncResult $Run $sources $sn Skipped 'Inactive without an existing endpoint' $null '' '' '' }
+            continue
+        }
+        $mac=$ep.Mac
+        $match='Serial'
+        $priority=3
+        if (!$ep) {
+            $mac=$createMacs | Where-Object {$_} | Select-Object -First 1
+            if (!$mac -or !$Run.CreateMissing -or !$Run.CanCreate) {
+                $why=if (!$mac) {'No serial match or usable creation MAC'} elseif (!$Run.CanCreate) {'Cannot verify serial visibility'} else {'Creation disabled'}
+                Add-SyncResult $Run $sources $sn Skipped $why $null '' $name $mac
+                continue
+            }
+            $priority=2
+            $match='New serial'
+        } else {
+            if (!$serialRows) { $match='Unique MAC without serial' }
+            elseif (!$createMacs.Count -or $mac -notin $createMacs) { $match='Serial, preserving ClearPass MAC' }
+            if ($ep.Status -eq 'Unknown') { $priority=1 }
+        }
+        $wanted=Get-InventoryAttributes $Run $group $ep
+        $plan.Add((New-InventoryJob $ep $sn $sources $mac Known $wanted $match $name $priority))
+    }
+    if (!$Run.AllowDeactivation) {
+        # A late per-device lookup can fail after other inactive jobs were planned.
+        foreach ($job in $plan.ToArray()) {
+            if ($job.Goal -ne 'Unknown') {continue}
+            Add-SyncResult $Run $job.Source $job.Serial Review 'Inactive changes suspended' $job.Endpoint '' '' $job.Mac
+            $null=$plan.Remove($job)
+        }
+    }
+    return ,$plan.ToArray()
+}
+Export-ModuleMember -Function New-SyncPlan,Get-EndpointFingerprint

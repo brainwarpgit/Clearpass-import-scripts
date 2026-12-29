@@ -1,0 +1,194 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Reconcile Mosyle, Action1 and GAM 7 inventory with one ClearPass scan.
+.DESCRIPTION
+    Default is preview. Use -Apply for writes and -CreateMissing for creation.
+    Only a complete, unfiltered all-source apply can record absence or deactivate.
+.EXAMPLE
+    .\Sync-ClearPass.ps1 -FullLog -ExportCsv
+.EXAMPLE
+    .\Sync-ClearPass.ps1 -Source Mosyle,Action1 -Serial ABC123
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('Mosyle','Action1','ChromeOS')][string[]]$Source=@('Mosyle','Action1','ChromeOS'),
+    [string]$Serial,
+    [switch]$Apply,
+    [switch]$CreateMissing,
+    [switch]$FullLog,
+    [switch]$ExportCsv,
+    [switch]$LegacyAttributesOnly,
+    [ValidateRange(1,100000)][int]$MaxPatches=10,
+    [ValidateRange(0,365)][int]$MissingGraceDays=3,
+    [ValidateRange(1,100)][int]$MaxInventoryDropPercent=20,
+    [string]$GamPath='gam',
+    [ValidateSet('Core','Selective','Full','Expanded')][string]$DataLevel='Selective',
+    [switch]$InventoryReports,
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,249}\z')][string]$InventoryReportId,
+    [ValidateRange(0,60000)][int]$Action1RequestDelayMs=2200,
+    [ValidateRange(0,60000)][int]$ClearPassRequestDelayMs=250,
+    [string]$LogDirectory='C:\bats\logs\ClearPassSync',
+    [string]$StateDirectory=(Join-Path $PSScriptRoot '.sync-state')
+)
+$ErrorActionPreference='Stop'
+foreach ($module in 'Logging','Device','Mosyle','Action1','ChromeOS','Inventory','ClearPass') {
+    Import-Module (Join-Path $PSScriptRoot "Modules/$module.psm1") -Scope Local -ErrorAction Stop
+}
+
+function Read-SyncSettings {
+    $path=Join-Path $PSScriptRoot 'secrets.psd1'
+    $localData=@{}
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        try { $localData=Import-PowerShellDataFile -LiteralPath $path -ErrorAction Stop }
+        catch {throw 'Unable to load local settings.'}
+    }
+    $config=@{Action1BaseUrl='https://app.action1.com/api/3.0';ClearPassBaseUrl='https://clearpass.dcchoctaws.net/api'}
+    $envNames=@{
+        MosyleEmail='MOSYLE_EMAIL';MosylePassword='MOSYLE_PASSWORD';MosyleAccessToken='MOSYLE_ACCESS_TOKEN'
+        Action1ClientId='ACTION1_CLIENT_ID';Action1ClientSecret='ACTION1_CLIENT_SECRET';Action1OrgId='ACTION1_ORG_ID'
+        Action1BaseUrl='ACTION1_BASE_URL';ClearPassBaseUrl='CLEARPASS_BASE_URL';ClearPassClientId='CLEARPASS_CLIENT_ID'
+        ClearPassClientSecret='CLEARPASS_CLIENT_SECRET';ClearPassAccessToken='CLEARPASS_ACCESS_TOKEN'
+    }
+    foreach ($key in $envNames.Keys) {
+        # Never pair one integration's client with a different integration's secret.
+        $section=$localData
+        if ($key -like 'Action1*') { $section=$localData.Action1 }
+        if ($key -like 'ClearPass*' -and $localData.ClearPass) { $section=$localData.ClearPass }
+        if ($section -and $section[$key]) { $config[$key]=$section[$key] }
+        $value=[Environment]::GetEnvironmentVariable($envNames[$key])
+        if ($value) { $config[$key]=$value }
+    }
+    return $config
+}
+
+function Get-ScopeKey($Settings) {
+    $value="$($Settings.ClearPassBaseUrl)|$($Settings.Action1BaseUrl)|$($Settings.Action1OrgId)|$($Settings.MosyleEmail)|$GamPath"
+    $hash=[Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($value))).Replace('-','') }
+    finally { $hash.Dispose() }
+}
+
+function Save-SyncHistory($History,$Path) {
+    $temp="$Path.$([Guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $History | Export-Clixml -LiteralPath $temp -Depth 6 -Encoding UTF8
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp,$Path,[Management.Automation.Language.NullString]::Value) }
+        else { [IO.File]::Move($temp,$Path) }
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
+$filter=Get-SerialKey $Serial
+if ($PSBoundParameters.ContainsKey('Serial') -and !$filter) {throw 'Supply a usable serial number.'}
+$requested=@('Mosyle','Action1','ChromeOS' | Where-Object {$_ -in $Source})
+if (!$requested.Count) {throw 'Select at least one inventory source.'}
+$lock=$null
+$run=$null
+$desktop=$PSVersionTable.PSEdition -eq 'Desktop'
+if ($desktop) { $oldTls=[Net.ServicePointManager]::SecurityProtocol }
+$stage='initialization'
+try {
+    if ($desktop) { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 }
+    $null=New-Item -ItemType Directory -Path $LogDirectory -Force
+    $null=New-Item -ItemType Directory -Path $StateDirectory -Force
+    $StateDirectory=(Get-Item -LiteralPath $StateDirectory).FullName
+    $lock=[IO.File]::Open((Join-Path $StateDirectory 'sync.lock'),'OpenOrCreate','ReadWrite','None')
+    $stamp=Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $run=@{
+        LogFile=(Join-Path $LogDirectory "ClearPassSync-$stamp.log");Clock=[Diagnostics.Stopwatch]::StartNew()
+        Mode=$(if ($Apply) {'APPLY'} else {'PREVIEW'});Apply=[bool]$Apply;CreateMissing=[bool]$CreateMissing
+        Outcome='FAILED';Warnings=0;Serial=$filter;FullLog=[bool]$FullLog;MaxPatches=$MaxPatches;Writes=0;Limited=$false
+        LegacyOnly=[bool]$LegacyAttributesOnly;GraceDays=$MissingGraceDays;Now=[datetime]::UtcNow
+        Failed=@();Results=[Collections.Generic.List[object]]::new();EndpointCount=0;Action1Delay=$Action1RequestDelayMs
+        AllSources=$false;AllowDeactivation=$false;AllowAbsence=$false;CanCreate=$false
+    }
+    Write-SyncLog $run "$($run.Mode) | Sources=$($requested -join ',') | Serial=$filter | MaxPatches=$MaxPatches | CreateMissing=$CreateMissing"
+    Write-SyncLog $run "Run log $($run.LogFile)"
+    $stage='loading settings'
+    $config=Read-SyncSettings
+    $collected=@{}
+    $counts=@{}
+    $complete=$true
+    foreach ($provider in $requested) {
+        $stage="collecting $provider"
+        try {
+            $result=switch ($provider) {
+                'Mosyle' { Get-MosyleInventory $run $config }
+                'Action1' { Get-Action1Inventory $run $config $DataLevel $Action1RequestDelayMs $InventoryReports $InventoryReportId }
+                'ChromeOS' { Get-ChromeOSInventory $run $GamPath }
+            }
+            if (!$result.Rows.Count) {throw 'Empty source inventory.'}
+            $collected[$provider]=$result
+            if (!$result.Complete) { $complete=$false }
+            foreach ($k in $result.Counts.Keys) { $counts[$k]=$result.Counts[$k] }
+            Write-SyncLog $run "$provider inventory=$($result.Rows.Count) | Complete=$($result.Complete)"
+        } catch {
+            $run.Failed+=$provider
+            # Only include fixed diagnostic strings. Server messages may contain credentials.
+            $hint=switch ($provider) {
+                'Mosyle' {'Check Manager API credentials and completeness of both iOS and Mac inventory.'}
+                'Action1' {'Check the organization, OAuth credentials and managed endpoint list.'}
+                'ChromeOS' {'Check GAM 7, the running account, credentials and CSV column names.'}
+            }
+            Write-SyncLog $run "$provider failed at line $($_.InvocationInfo.ScriptLineNumber) ($($_.Exception.GetType().Name), HTTP $([int]$_.Exception.Response.StatusCode)). No deactivations this run. $hint" ERROR
+        }
+    }
+    if (!$collected.Count) { throw 'No usable inventories.' }
+    $run.AllSources=($collected.Count -eq 3)
+    $run.AllowDeactivation=($run.AllSources -and !$filter -and $complete)
+    $run.AllowAbsence=$run.AllowDeactivation
+    $stage='reading prior inventory'
+    $path=Join-Path $StateDirectory ("history-$(Get-ScopeKey $config).xml")
+    $history=@{Counts=@{};Entries=@{}}
+    if ($run.AllowDeactivation -and (Test-Path -LiteralPath $path)) {
+        $history=Import-Clixml -LiteralPath $path
+        if ($history.Entries -isnot [hashtable] -or $history.Counts -isnot [hashtable]) { throw 'Invalid sync history.' }
+        foreach ($key in $counts.Keys) {
+            $last=$history.Counts[$key]
+            if ($last -and $counts[$key] -lt ($last*(1-$MaxInventoryDropPercent/100.0))) {
+                $run.AllowAbsence=$false
+                Write-SyncLog $run "$key inventory fell from $last to $($counts[$key]). Missing-device processing suspended." WARN
+            }
+        }
+    }
+    $stage='ClearPass authentication'
+    $connection=Connect-SyncClearPass $run $config
+    $stage='shared ClearPass inventory'
+    $endpoints=Get-ClearPassInventory $run $connection
+    foreach ($ep in $endpoints) {
+        foreach ($field in 'Serial Number','Inventory Serial Number','Mosyle serial_number','Action1SerialNumber','Google Serial Number') {
+            if (Get-SerialKey $ep.Attributes[$field]) { $run.CanCreate=$true; break }
+        }
+        if ($run.CanCreate) { break }
+    }
+    if (!$run.CanCreate) { Write-SyncLog $run 'No usable ClearPass serial attributes visible. Creation suspended.' WARN }
+    $stage='identity checks and planning'
+    $plan=New-SyncPlan $run $collected $endpoints $history $config
+    Write-SyncLog $run "Decisions=$($plan.Count) | Allow inactive changes=$($run.AllowDeactivation) | Allow absence=$($run.AllowAbsence)"
+    $stage='ClearPass execution'
+    Invoke-ClearPassPlan $run $connection $plan $ClearPassRequestDelayMs
+    if ($Apply -and $run.AllowDeactivation) {
+        $stage='saving verified membership'
+        foreach ($job in $plan) {
+            if (!$job.Verified) {continue}
+            $id=$job.Verified.Id
+            if ($job.Goal -eq 'Known') {
+                $history.Entries[$id]=@{Key=(Get-EndpointFingerprint $job.Verified $job.Serial);Since=''}
+            } else { $history.Entries.Remove($id) }
+        }
+        if ($run.AllowAbsence) { $history.Counts=$counts }
+        Save-SyncHistory $history $path
+    }
+    $run.Outcome=if ($run.Failed.Count -or $run.Limited) {'PARTIAL'} elseif ($run.Warnings -or !$run.AllowAbsence) {'COMPLETED WITH WARNINGS'} else {'SUCCESS'}
+} catch {
+    $why="Failed during $stage ($($_.Exception.GetType().Name), HTTP $([int]$_.Exception.Response.StatusCode), line $($_.InvocationInfo.ScriptLineNumber))."
+    if ($run) { Write-SyncLog $run $why ERROR }
+    throw $why
+} finally {
+    try { if ($run) { Complete-SyncLog $run $ExportCsv } }
+    finally {
+        if ($lock) { $lock.Dispose() }
+        if ($desktop) { [Net.ServicePointManager]::SecurityProtocol=$oldTls }
+    }
+}
+if ($run.Outcome -eq 'PARTIAL') { throw 'Partial sync. Review the source failures or write limit in the run log.' }

@@ -1,0 +1,12 @@
+# Local credentials for the ClearPass import scripts
+/secrets.psd1
+
+# Combined sync history, lock and reports
+/.sync-state/
+ClearPassSync-*.log
+ClearPassSync-*.csv
+
+# Legacy sync runtime files and macOS folder metadata
+/*.lock
+/Action1-*.state
+.DS_Store
