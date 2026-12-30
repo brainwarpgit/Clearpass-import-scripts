@@ -62,6 +62,30 @@ $providerFields=@{
         'Google ethernetMacAddress0'='Chrome_ethernetMacAddress0'
     }
 }
+# Supplemental attributes stay outside the owner serial, provider ID and
+# legacy migration maps. They never supply an identity for an endpoint.
+$crowdStrikeFields=[ordered]@{
+    device_id='CrowdStrike_Device_ID'
+    serial_number='CrowdStrike_Serial_Number'
+    hostname='CrowdStrike_Hostname'
+    mac_address='CrowdStrike_MAC_Address'
+    system_manufacturer='CrowdStrike_Manufacturer'
+    system_product_name='CrowdStrike_Model'
+    machine_domain='CrowdStrike_Domain'
+    platform_name='CrowdStrike_Platform'
+    os_version='CrowdStrike_OS_Version'
+    os_build='CrowdStrike_OS_Build'
+    product_type_desc='CrowdStrike_Product_Type'
+    tags='CrowdStrike_Tags'
+    agent_version='CrowdStrike_Agent_Version'
+    first_seen='CrowdStrike_First_Seen'
+    status='CrowdStrike_Status'
+    provision_status='CrowdStrike_Provision_Status'
+    reduced_functionality_mode='CrowdStrike_Reduced_Functionality_Mode'
+    safe_mode='CrowdStrike_Safe_Mode'
+    device_policies='CrowdStrike_Policy_Information'
+}
+
 $providerIds=@{Mosyle='Mosyle deviceudid';Action1='Action1EndpointId';ChromeOS='Google Device ID'}
 $providerSerials=@{Mosyle='Mosyle serial_number';Action1='Action1SerialNumber';ChromeOS='Google Serial Number'}
 $serialFields=@('Serial Number','Inventory Serial Number','Action1 Serial Number','GoogleSerialNumber')
@@ -71,6 +95,7 @@ foreach ($source in $providerFields.Keys) {
 }
 function Get-SyncAttributeSchema {
     return @{
+        CrowdStrikeFields=$crowdStrikeFields
         Fields=$providerFields; Ids=$providerIds; Serials=$providerSerials; SerialFields=$serialFields
         Common=@('Inventory Serial Number','Inventory Source','Inventory Active','Inventory Device Name',
             'Inventory Device Model','Inventory OS','Inventory OS Version','Inventory Asset Tag')

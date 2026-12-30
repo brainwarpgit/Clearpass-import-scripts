@@ -38,6 +38,15 @@ function Reset-Lab {
         mac=@(@{os='mac';deviceudid='uid-b';serial_number='B200';device_name='Laptop';is_deleted=$false;wifi_mac_address='00:11:22:33:44:03'})
         action=@([pscustomobject]@{id='a1-b';name='Laptop';serial='B200';mac_addresses=@('00:11:22:33:44:03');os_name='macOS';model='A1 model'})
         google=@([pscustomobject]@{deviceId='g-c';serialNumber='C300';status='ACTIVE';macAddress='001122334404';model='Chromebook';annotatedAssetId='C-tag';osVersion='130'})
+        falcon=@(
+            @{device_id='falcon-b';serial_number='B200';hostname='Laptop';mac_address='001122334403';status='normal'},
+            @{device_id='falcon-d';serial_number='D400';hostname='InventoryPC';mac_address='00-11-22-33-44-06'
+              system_manufacturer='Example';system_product_name='Desktop';machine_domain='test.invalid';platform_name='Windows'
+              os_version='Windows 11';os_build='26100';product_type_desc='Workstation';tags=@('Z','A','A')
+              agent_version='7.1';first_seen='2021-02-03T04:05:06Z';status='contained';provision_status='Provisioned'
+              reduced_functionality_mode='yes';safe_mode=$false
+              device_policies=@{prevention=@{policy_id='p1';applied=$true};update=@{policy_type='sensor_update';policy_id='s2'}}}
+        )
         cp=@{'1'=(New-TestEndpoint 1 '00:11:22:33:44:01' 'A100');'2'=(New-TestEndpoint 2 '00:11:22:33:44:03' 'B200');'3'=(New-TestEndpoint 3 '00:11:22:33:44:04' 'C300');'4'=(New-TestEndpoint 4 '00:11:22:33:44:05' 'UNMANAGED' Known)}
         calls=[Collections.Generic.List[string]]::new();writes=[Collections.Generic.List[object]]::new()
     }
@@ -64,6 +73,33 @@ function global:Invoke-WebRequest {
     if ($Body -is [byte[]]) { $payload=[Text.Encoding]::UTF8.GetString($Body) | ConvertFrom-Json }
     $headersOut=@{}
     switch -Regex ($route) {
+        '^POST /oauth2/token$' {
+            if ($Uri.GetLeftPart([UriPartial]::Authority) -ne 'https://api.laggar.gcw.crowdstrike.com' -or
+                $ContentType -ne 'application/x-www-form-urlencoded' -or $Body -cne 'client_id=mock%2Bclient&client_secret=mock%26falcon%3Dsecret' -or
+                $Headers.Authorization) { throw 'Unexpected Falcon token request' }
+            $result=@{access_token='mock-falcon-token';expires_in=1800}
+        }
+        '^GET /devices/combined/devices/v1$' {
+            if ($Uri.GetLeftPart([UriPartial]::Authority) -ne 'https://api.laggar.gcw.crowdstrike.com' -or
+                $Headers.Authorization -cne 'Bearer mock-falcon-token' -or $Uri.Query -notmatch 'sort=device_id.asc' -or
+                $Uri.Query -notmatch 'fields=([^&]+)') {throw 'Unexpected Falcon host request'}
+            $lab.FalconFields=$Matches[1].Split(',')
+            $page=@{total=$lab.falcon.Count}
+            if ($Uri.Query -match '&offset=') {
+                if (!$Uri.Query.EndsWith('&offset=page%2Btwo%2F%3D')) { throw 'Cursor must be escaped' }
+                $batch=@($lab.falcon | Select-Object -Skip 1)
+                if ($lab.FalconFailure -eq 'repeated') { $page.next='page+two/=' }
+                if ($lab.FalconFailure -eq 'changed') { $page.total++ }
+            } else {
+                $batch=@($lab.falcon | Select-Object -First 1)
+                if ($lab.falcon.Count -gt 1 -and $lab.FalconFailure -ne 'truncated') { $page.next='page+two/=' }
+            }
+            $result=@{resources=$batch;meta=@{pagination=$page};errors=@()}
+            $page.count=$batch.Count
+            if ($lab.FalconFailure -eq 'bad-count') { $page.count++ }
+            if ($lab.FalconFailure -eq 'error') { $result.errors=@(@{message='mock-private-error'}) }
+            if ($lab.FalconFailure -eq 'malformed') { $result.Remove('meta') }
+        }
         '^POST /v2/login$' { if ($lab.FailMosyle) {throw 'Simulated failure'}; $headersOut.Authorization='Bearer jwt';$result=@{} }
         '^POST /v2/listdevices$' {
             $items=$lab[$payload.options.os]
@@ -120,6 +156,9 @@ function global:Invoke-WebRequest {
     }
     if ($route -match '^(PATCH /api/endpoint/\d+|POST /api/endpoint)$') {
         $lab.writes.Add($payload)
+        if ($payload.attributes.CrowdStrike_First_Seen) {
+            $lab.FalconWireTime=([Text.Encoding]::UTF8.GetString($Body) -cmatch '"CrowdStrike_First_Seen"\s*:\s*"2021-02-03T04:05:06Z"')
+        }
         if ($payload.attributes) {
             foreach ($p in $payload.attributes.PSObject.Properties) {
                 if ($p.Value -eq '--For-Delete--') {
@@ -156,11 +195,11 @@ try {
     }
     Reset-Lab
     $moduleCheck=@(& $subject -CheckModules -LogDirectory $logs -StateDirectory $stateDir)
-    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True .+LogRetention=True .+ProviderAttributes=True' -and $moduleCheck -match 'Inventory\.psm1$' -and
+    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True .+LogRetention=True .+ProviderAttributes=True .+CrowdStrike=True' -and $moduleCheck -match 'CrowdStrike\.psm1$' -and
         !$SyncLab.calls.Count -and !(Test-Path $logs) -and !(Test-Path $stateDir)) 'Module checks must finish before settings, logging and network access'
     # Replace the files after a successful import. A cached module would mask the
     # incompatible deployment, and a second cached import would hide the repair.
-    foreach ($component in 'Inventory','Logging') {
+    foreach ($component in 'Inventory','Logging','CrowdStrike') {
         $path=Join-Path $tmp "Modules/$component.psm1"
         $stub=if ($component -eq 'Inventory') { 'function New-SyncPlan {}' } else { 'function Add-SyncResult($Run) {}' }
         Set-Content -LiteralPath $path -Value $stub -Encoding UTF8
@@ -181,7 +220,7 @@ try {
             Assert-Test ($map[$legacy] -ceq $expected.Replace(' ','_')) "Changed suffix or capitalization for $legacy"
         }
     }
-    Write-Host 'PASS exact source suffixes and capitalization for all 53 attributes'
+    Write-Host 'PASS exact source suffixes and capitalization for all 53 migrated attributes'
     @'
 @{
     ClearPassClientId='test-client'
@@ -708,6 +747,183 @@ try {
         }
     }
     Write-Host 'PASS Action1 missing-ID confirmation and late provider outage'
+    # Only this isolated synthetic file is edited. An unconfigured installation
+    # continues its original three-source schedule.
+    $testSettings=Join-Path $tmp 'secrets.psd1'
+    $originalSettings=[IO.File]::ReadAllText($testSettings)
+    $blankSettings=$originalSettings.Insert($originalSettings.LastIndexOf('}'),"CrowdStrike=@{CrowdStrikeClientId='';CrowdStrikeClientSecret=''}`n")
+    $fullSettings=$blankSettings.Replace("CrowdStrikeClientId=''","CrowdStrikeClientId='mock+client'").Replace("CrowdStrikeClientSecret=''","CrowdStrikeClientSecret='mock&falcon=secret'")
+    [IO.File]::WriteAllText($testSettings,$blankSettings)
+    Reset-Lab
+    Invoke-Lab
+    Assert-Test (!($SyncLab.calls -match '^POST /oauth2/token') -and $TestOutput -match 'Allow inactive changes=True') 'Blank Falcon credentials must preserve existing schedules'
+    Invoke-Lab @{Source='CrowdStrike'} 'Failed during collecting CrowdStrike'
+    Assert-Test (!$SyncLab.calls.Count) 'Explicit Falcon selection requires its own credentials'
+    [IO.File]::WriteAllText($testSettings,$fullSettings)
+    Invoke-Lab @{CreateMissing=$true;ExportCsv=$true}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'CrowdStrike inventory=2' -and
+        $TestOutput -match 'CrowdStrike_Serial_Number=2/2' -and $TestOutput -match 'CrowdStrike_Safe_Mode=1/2' -and
+        $TestOutput -notmatch 'WouldCreate' -and $TestOutput -match 'WouldUpdate=3' -and
+        $TestOutput -match 'CrowdStrike supplement .+Matched=1 .+Skipped=1' -and
+        $TestOutput -match 'WouldUpdate .+Serial=B200 .+CrowdStrike_Device_ID.+status=Known' -and
+        @($SyncLab.calls -match '^GET /devices/combined/').Count -eq 2 -and
+        @($SyncLab.calls -match '^GET /api/endpoint$').Count -eq 1 -and
+        $TestOutput -notmatch 'mock-falcon-token|mock&falcon|mock\+client') 'Paginated Falcon preview must reuse the shared ClearPass scan and protect credentials'
+    $expected=@{
+        Device_ID='falcon-d';Serial_Number='D400';Hostname='InventoryPC';MAC_Address='00:11:22:33:44:06'
+        Manufacturer='Example';Model='Desktop';Domain='test.invalid';Platform='Windows';OS_Version='Windows 11'
+        OS_Build='26100';Product_Type='Workstation';Tags='A, Z';Agent_Version='7.1';First_Seen='2021-02-03T04:05:06Z'
+        Status='contained';Provision_Status='Provisioned';Reduced_Functionality_Mode='yes';Safe_Mode='false'
+        Policy_Information='prevention=p1; sensor_update=s2'
+    }
+    Assert-Test ($SyncLab.FalconFields.Count -eq 19 -and !($SyncLab.falcon[1].Keys | Where-Object {$_ -cnotin $SyncLab.FalconFields})) 'Request all 19 Falcon fields'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    $promotion=@($SyncLab.writes | Where-Object { $_.attributes.CrowdStrike_Device_ID -eq 'falcon-b' })
+    Assert-Test (!$SyncLab.cp['99'] -and $SyncLab.writes.Count -eq 3 -and
+        !($SyncLab.calls -match 'endpoint/mac-address/') -and $promotion.Count -eq 1 -and
+        $promotion[0].status -eq 'Known' -and $promotion[0].attributes.Action1_EndpointId -eq 'a1-b' -and
+        $SyncLab.cp['2'].attributes.CrowdStrike_Device_ID -eq 'falcon-b') 'Promote and supplement in one owner PATCH. Ignore the unowned Falcon record'
+    $SyncLab.action+=[pscustomobject]@{id='pc-d';name='Desktop';serial='D400';mac_addresses=@()}
+    Invoke-Lab @{Apply=$true;CreateMissing=$true;Serial='D400'}
+    Assert-Test (!$SyncLab.writes.Count -and !($SyncLab.calls -match 'endpoint/mac-address/')) 'A Falcon MAC cannot supply the missing creation MAC for an owner'
+    $SyncLab.action[1].mac_addresses=@('00:11:22:33:44:88')
+    $SyncLab.falcon[1].serial_number=' d400 '
+    Invoke-Lab @{Apply=$true;Serial='D400'}
+    Assert-Test (!$SyncLab.writes.Count) 'Matching Falcon data cannot bypass the creation switch'
+    Invoke-Lab @{CreateMissing=$true;Serial='D400'}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'WouldCreate .+Serial=D400 .+Action1_EndpointId.+CrowdStrike_Device_ID.+status=Known') 'Preview must include the full proposed creation'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true;MaxPatches=1}
+    $new=$SyncLab.cp['99']
+    Assert-Test ($new.status -eq 'Known' -and $new.mac_address -eq '00:11:22:33:44:88' -and
+        $new.attributes.CrowdStrike_Device_ID -eq 'falcon-d' -and $new.attributes.Action1_EndpointId -eq 'pc-d' -and
+        @($new.attributes.Keys -like 'CrowdStrike_*').Count -eq 19 -and $SyncLab.writes.Count -eq 1 -and
+        $SyncLab.calls.Contains('POST /api/endpoint') -and !($SyncLab.calls -match '^PATCH ')) 'Create with the owner MAC and all 19 Falcon fields in one POST'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    Assert-Test (!$SyncLab.writes.Count) 'An immediate rerun should need no follow-up Falcon write'
+    $SyncLab.falcon[0].mac_address='00:11:22:33:44:01'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    Assert-Test ($SyncLab.cp['2'].attributes.CrowdStrike_MAC_Address -eq '00:11:22:33:44:01' -and
+        $SyncLab.cp['2'].mac_address -eq '00:11:22:33:44:03' -and $SyncLab.writes.Count -eq 1) 'Another device MAC must not override B200 serial enrichment'
+    $SyncLab.action[1].name='Updated'
+    $SyncLab.falcon[1].hostname='Renamed'
+    $expected.Hostname='Renamed'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $new.attributes.Action1_EndpointName -eq 'Updated' -and
+        $SyncLab.writes[0].attributes.CrowdStrike_Hostname -eq 'Renamed' -and $new.mac_address -eq '00:11:22:33:44:88') 'Combine owner and Falcon changes in one PATCH without changing the primary MAC'
+    foreach ($key in $expected.Keys) {
+        $attr="CrowdStrike_$key"
+        if ($key -eq 'First_Seen') {
+            Assert-Test $SyncLab.FalconWireTime 'First seen should be serialized as an ISO UTC timestamp'
+            continue
+        }
+        Assert-Test ($new.attributes.Keys -ccontains $attr -and $new.attributes[$attr] -ceq $expected[$key]) "Incorrect $attr mapping"
+    }
+    $SyncLab.falcon[1].tags=@('A','Z')
+    $SyncLab.falcon[1].device_policies.prevention.applied=$false
+    $SyncLab.falcon[1].device_policies.update.applied_date='2099-01-01'
+    $new.attributes.CrowdStrike_MAC_Address='001122334406'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true;RemoveLegacyAttributes=$true}
+    Assert-Test (!$SyncLab.writes.Count -and @($new.attributes.Keys -like 'CrowdStrike_*').Count -eq 19) 'Policy metadata, tag order, MAC format and cleanup should produce no redundant writes'
+    $SyncLab.falcon[1].mac_address=''
+    $SyncLab.falcon[1].status='containment_pending'
+    Invoke-Lab @{Source='CrowdStrike';Apply=$true;CreateMissing=$true;Serial='D400'}
+    Assert-Test ($new.status -eq 'Known' -and $new.attributes.CrowdStrike_Status -eq 'containment_pending' -and
+        $new.attributes.CrowdStrike_MAC_Address -eq '001122334406' -and $SyncLab.writes.Count -eq 1 -and
+        !$SyncLab.writes[0].status -and !($SyncLab.writes[0].attributes.PSObject.Properties.Name -notlike 'CrowdStrike_*') -and
+        !($SyncLab.calls -match 'GAM|/v2/login|api/3.0')) 'Falcon-only PATCH requires a verified stored owner, never changing status'
+    $SyncLab.falcon[1].status='normal'
+    foreach ($status in 'Unknown','Disabled') {
+        $new.status=$status
+        Invoke-Lab @{Source='CrowdStrike';Apply=$true;CreateMissing=$true;Serial='D400'}
+        Assert-Test (!$SyncLab.writes.Count -and $new.status -eq $status) "Falcon must not touch a $status endpoint"
+    }
+    Write-Host 'PASS Falcon GovCloud OAuth, pagination, all 19 attributes, serial-only supplements, owner creation and idempotence'
+    Reset-Lab
+    $SyncLab.cp['1'].attributes.Remove('Serial Number')
+    $SyncLab.falcon[1].serial_number='A100'
+    $SyncLab.falcon[1].mac_address=''
+    Invoke-Lab @{Apply=$true;Serial='A100';LegacyAttributesOnly=$true}
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.writes[0].status -eq 'Known' -and
+        $SyncLab.writes[0].attributes.'Mosyle serial_number' -eq 'A100' -and
+        $SyncLab.writes[0].attributes.CrowdStrike_Serial_Number -eq 'A100') 'A verified owner MAC can fill a missing serial and join Falcon by the newly supplied serial in one PATCH'
+    Reset-Lab
+    $SyncLab.cp['2'].status='Disabled'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true;Serial='B200'}
+    Assert-Test (!$SyncLab.writes.Count -and $SyncLab.cp['2'].status -eq 'Disabled') 'A matching supplement never overrides a protected owner decision'
+    Reset-Lab
+    $SyncLab.cp['4'].attributes['Serial Number']='D400'
+    $SyncLab.cp['4'].attributes.CrowdStrike_Serial_Number='D400'
+    $SyncLab.cp['4'].attributes.CrowdStrike_Device_ID='falcon-d'
+    $SyncLab.falcon[1].mac_address=$SyncLab.cp['4'].mac_address
+    Invoke-Lab @{Source='CrowdStrike';Apply=$true;CreateMissing=$true}
+    Assert-Test (!$SyncLab.writes.Count -and !($SyncLab.calls -match 'endpoint/mac-address/')) 'A generic serial, old Falcon attributes and matching MAC cannot prove ownership'
+    $SyncLab.cp['4'].attributes.Action1_EndpointId='pc-d'
+    $SyncLab.cp['4'].attributes.Action1_SerialNumber='D400'
+    $SyncLab.cp['4'].attributes.Action1_IsDeleted='true'
+    Invoke-Lab @{Source='CrowdStrike';Apply=$true;CreateMissing=$true}
+    Assert-Test (!$SyncLab.writes.Count) 'An inactive stored owner cannot authorize a supplement'
+    $SyncLab.cp['4'].attributes.Action1_IsDeleted='false'
+    $SyncLab.falcon[1].serial_number='UNRELATED'
+    Invoke-Lab @{Source='CrowdStrike';Apply=$true;CreateMissing=$true}
+    Assert-Test (!$SyncLab.writes.Count) 'Never match by Falcon ID or MAC in place of a serial'
+    Reset-Lab
+    $SyncLab.cp['2'].status='Known'
+    $SyncLab.falcon+=@{device_id='copy';serial_number=' b200 ';hostname='Copy';mac_address='001122334477'}
+    $SyncLab.falcon+=@{device_id='missing';serial_number='UNKNOWN';hostname='Missing';mac_address='001122334403'}
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    Assert-Test (!$SyncLab.cp['99'] -and $TestOutput -match 'Duplicate serial in CrowdStrike' -and $TestOutput -match 'No usable serial' -and
+        $SyncLab.cp['2'].attributes.Action1_EndpointId -and !$SyncLab.cp['2'].attributes.CrowdStrike_Device_ID) 'Ambiguous Falcon rows skip only the supplement, never blocking owner inventory'
+    Reset-Lab
+    $SyncLab.cp['2'].status='Known'
+    $SyncLab.cp['2'].attributes.CrowdStrike_Device_ID='other'
+    Invoke-Lab @{Apply=$true;Serial='B200'}
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $TestOutput -match 'Conflicting stored CrowdStrike identity' -and
+        $SyncLab.cp['2'].attributes.CrowdStrike_Device_ID -eq 'other') 'Disputed Falcon IDs hold only the extra fields'
+    Reset-Lab
+    $SyncLab.cp['1'].attributes=@{CrowdStrike_Serial_Number='A100';CrowdStrike_Device_ID='falcon-a'}
+    $SyncLab.ios[0].wifi_mac_address=''
+    $SyncLab.ios[0].ethernet_mac_address=''
+    Invoke-Lab @{Source='Mosyle';Apply=$true;Serial='A100'}
+    Assert-Test (!$SyncLab.writes.Count -and $SyncLab.cp['1'].status -eq 'Unknown') 'A stored Falcon serial must not identify an endpoint for Mosyle'
+    Write-Host 'PASS unowned, inactive, duplicate, missing and conflicting Falcon identities cannot grant access or block independent matches'
+    foreach ($failure in 'error','malformed','repeated','truncated','changed','bad-count','duplicate-id','empty') {
+        Reset-Lab
+        $SyncLab.FalconFailure=$failure
+        if ($failure -eq 'duplicate-id') { $SyncLab.falcon[1].device_id='falcon-b' }
+        if ($failure -eq 'empty') { $SyncLab.falcon=@() }
+        Invoke-Lab @{Source='CrowdStrike';Apply=$true;CreateMissing=$true} 'Failed during collecting CrowdStrike'
+        Assert-Test (!$SyncLab.writes.Count -and !($SyncLab.calls -match '/api/endpoint') -and
+            $TestOutput -notmatch 'mock-private-error|mock-falcon-token|mock&falcon') "Reject incomplete Falcon scan before ClearPass access for $failure"
+    }
+    Reset-Lab
+    Invoke-Lab @{Apply=$true;CreateMissing=$true}
+    $SyncLab.ios[0].is_deleted=$true
+    $SyncLab.FalconFailure='error'
+    Invoke-Lab @{Apply=$true} 'Partial sync'
+    Assert-Test ($SyncLab.cp['1'].status -eq 'Known' -and !$SyncLab.writes.Count -and $TestOutput -match 'Failed sources=CrowdStrike') 'Falcon failure suspends cleanup even with three healthy sources'
+    $SyncLab.FalconFailure=''
+    Invoke-Lab @{Apply=$true;Source=@('Mosyle','Action1','ChromeOS')}
+    Assert-Test ($SyncLab.cp['1'].status -eq 'Unknown' -and $TestOutput -match 'Allow inactive changes=True') 'All three owners are sufficient for cleanup without Falcon'
+    Reset-Lab
+    $SyncLab.falcon[0].serial_number='C300'
+    $SyncLab.falcon[1].serial_number='A100'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.cp['3'].attributes.CrowdStrike_Device_ID -and $SyncLab.cp['1'].attributes.CrowdStrike_Device_ID) 'ChromeOS and Mosyle promotions receive Falcon attributes immediately'
+    $SyncLab.google[0].status='DEPROVISIONED'
+    $SyncLab.google+=[pscustomobject]@{deviceId='new';serialNumber='NEW';status='ACTIVE';macAddress='001122334488'}
+    $SyncLab.ios[0].serial_number='REPLACEMENT'
+    $SyncLab.ios[0].deviceudid='uid-new'
+    $SyncLab.ios[0].wifi_mac_address='001122334489'
+    $SyncLab.ios[0].ethernet_mac_address=''
+    $SyncLab.falcon[0].hostname='Changed'
+    Invoke-Lab @{Apply=$true;MissingGraceDays=0}
+    Assert-Test ($SyncLab.cp['3'].status -eq 'Unknown' -and $SyncLab.cp['3'].attributes.CrowdStrike_Hostname -ne 'Changed' -and
+        $SyncLab.cp['1'].status -eq 'Known' -and $TestOutput -match 'First missing observation') 'Falcon presence cannot prevent ChromeOS deprovisioning or reset Mosyle absence'
+    [IO.File]::WriteAllText($testSettings,$blankSettings)
+    Invoke-Lab @{Apply=$true;MissingGraceDays=0}
+    Assert-Test ($SyncLab.cp['1'].status -eq 'Unknown' -and $SyncLab.cp['3'].status -eq 'Unknown') 'Falcon configuration and attributes cannot affect owner history or cleanup'
+    [IO.File]::WriteAllText($testSettings,$originalSettings)
+    Write-Host 'PASS Falcon malformed scans, source failures, independent deprovisioning and owner absence history'
     Reset-Lab
     # Age only synthetic files in an isolated log folder.
     $logs=Join-Path $tmp 'retention'

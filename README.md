@@ -1,6 +1,7 @@
 # ClearPass inventory sync
 
-`Sync-ClearPass.ps1` combines Mosyle Manager, Action1 and ChromeOS inventory.
+`Sync-ClearPass.ps1` combines Mosyle Manager, Action1, ChromeOS and
+supplemental CrowdStrike Falcon attributes.
 It matches devices by serial number for EAP-TLS inventory checks. A single
 paginated ClearPass scan serves all selected sources. Individual endpoint
 lookups check identities and verify writes.
@@ -8,7 +9,7 @@ lookups check identities and verify writes.
 ## Start with a preview
 
 Deploy `Sync-ClearPass.ps1` and the whole `Modules` directory together. The
-script reloads all eight modules on each invocation, including when the same
+script reloads all nine modules on each invocation, including when the same
 PowerShell session stays open during an update. Check the deployment offline
 before starting a full run.
 
@@ -17,10 +18,11 @@ before starting a full run.
 ```
 
 Confirm the displayed folder is your intended deployment and look for
-`AdapterPlanner=True`, `AdapterReport=True`, `LogRetention=True` and
-`ProviderAttributes=True`. These checks cover adapter cleanup, log retention
-and the provider-specific attribute migration. This command exits before reading credentials, starting GAM,
-contacting services or accessing logs or state files.
+`AdapterPlanner=True`, `AdapterReport=True`, `LogRetention=True`,
+`ProviderAttributes=True` and `CrowdStrike=True`. These checks cover adapter
+cleanup, log retention, provider attributes and CrowdStrike support. This
+command exits before reading credentials, starting GAM, contacting services
+or accessing logs or state files.
 
 Run from this directory in Windows PowerShell 5.1 under the account configured
 for GAM 7. The default run contacts live inventory services and writes local
@@ -46,13 +48,14 @@ Pause legacy writers before a live apply. These commands change ClearPass.
 ### Configuration
 
 Keep the ignored `secrets.psd1` beside the script. Protect it with filesystem
-permissions. The existing split file works without adding a new section.
+permissions. Use the existing sections and add the CrowdStrike section when ready.
 
 | Connection | Keys in the data file |
 | --- | --- |
 | Mosyle Manager v2 | Top-level `MosyleEmail`, `MosylePassword`, `MosyleAccessToken` |
 | Action1 | `Action1` section with `Action1BaseUrl`, `Action1ClientId`, `Action1ClientSecret`, `Action1OrgId` |
 | ChromeOS | GAM 7 uses the running account's configuration. Set `-GamPath` if `gam` is outside PATH. |
+| CrowdStrike Falcon | `CrowdStrike` section with `CrowdStrikeClientId` and `CrowdStrikeClientSecret` |
 | Shared ClearPass | Top-level `ClearPassClientId` and `ClearPassClientSecret` by default. Optionally add a dedicated `ClearPass` section with `ClearPassBaseUrl` and either `ClearPassAccessToken` or both OAuth keys. |
 
 The shared connection uses the original Mosyle ClearPass server by default.
@@ -68,6 +71,98 @@ names are `MOSYLE_EMAIL`, `MOSYLE_PASSWORD`, `MOSYLE_ACCESS_TOKEN`,
 `CLEARPASS_BASE_URL`, `CLEARPASS_CLIENT_ID`, `CLEARPASS_CLIENT_SECRET` and
 `CLEARPASS_ACCESS_TOKEN`. Verify the target and credential set together when
 using an environment override.
+
+### CrowdStrike GovCloud setup
+
+Use a dedicated Falcon API client with [Hosts read access](https://developer.crowdstrike.com/api-reference/collections/hosts/).
+The collector uses [the US-GOV region](https://developer.crowdstrike.com/falcon-mcp/getting-started/credentials)
+at `https://api.laggar.gcw.crowdstrike.com`. Fill in these two entries
+inside the outer hashtable in the local `secrets.psd1` on the sync host.
+
+```powershell
+CrowdStrike = @{
+    CrowdStrikeClientId = ''
+    CrowdStrikeClientSecret = ''
+}
+```
+
+The default schedule continues with three sources while both entries are
+empty. Once populated, the default includes all four. A partially filled
+pair fails the CrowdStrike collection. If a scheduled command specifies
+`-Source`, add `CrowdStrike` to that list or omit `-Source` for all configured
+sources. No environment override is used for this pair.
+
+Preview CrowdStrike alone to check collection and then preview the full
+merge to detect conflicts across inventories. Both commands leave ClearPass
+unchanged. The second previews creations from the three inventory owners only.
+
+```powershell
+.\Sync-ClearPass.ps1 -Source CrowdStrike -FullLog -ExportCsv
+.\Sync-ClearPass.ps1 -CreateMissing -FullLog -ExportCsv
+```
+
+Look for `Inventory coverage` in the log. Each CrowdStrike field has a count
+of hosts with a usable value out of all hosts collected, before matching.
+The collector authenticates with OAuth2 and reads the combined Hosts
+endpoint in pages. It uses the returned `next` cursor and checks for repeated
+IDs, inconsistent totals, API errors and missing pages. As with other selected
+sources, a failed scan makes the run partial and suspends cleanup.
+
+**CrowdStrike adds reporting fields only.** Action1, Mosyle and ChromeOS
+determine which devices belong in ClearPass. The sync first plans their
+changes. It then matches Falcon data to each planned Known primary using
+the inventory owner's serial, ignoring case and surrounding spaces.
+New endpoints receive the fields in the original POST. Unknown-to-Known
+promotions and updates to existing Known endpoints receive them in the
+same PATCH. Each combined write counts once toward `-MaxPatches`.
+
+- A Falcon record cannot create an endpoint, change its status or keep an
+  inactive or missing device Known, even with `-Apply -CreateMissing`.
+  Creation still requires an eligible owner MAC and a fresh 404 lookup.
+- A different or missing MAC is fine. Falcon MACs and IDs never select an
+  endpoint or authorize creation. Missing or repeated Falcon serials
+  skip the supplement. Conflicting stored Falcon identifiers are reported
+  for review. These cases leave the owner decisions intact.
+- With `-Source CrowdStrike` alone, the stored endpoint must be uniquely
+  matched, Known and have an owner's matching serial, ID and active state.
+  A generic serial alone is insufficient. This mode only updates
+  `CrowdStrike_` fields and never advances membership history.
+- A Falcon row without an eligible target is logged as `Skipped`. See
+  `CrowdStrike supplement` for matched, skipped and review totals. A match
+  only results in a write if a value actually changed. Missing Falcon rows
+  leave previously recorded reporting values in place.
+
+| Falcon API field | ClearPass attribute | Priority |
+| --- | --- | --- |
+| `device_id` | `CrowdStrike_Device_ID` | Essential |
+| `serial_number` | `CrowdStrike_Serial_Number` | Essential |
+| `hostname` | `CrowdStrike_Hostname` | Essential |
+| `mac_address` | `CrowdStrike_MAC_Address` | Recommended |
+| `system_manufacturer` | `CrowdStrike_Manufacturer` | Recommended |
+| `system_product_name` | `CrowdStrike_Model` | Recommended |
+| `machine_domain` | `CrowdStrike_Domain` | Recommended |
+| `platform_name` | `CrowdStrike_Platform` | Essential |
+| `os_version` | `CrowdStrike_OS_Version` | Essential |
+| `os_build` | `CrowdStrike_OS_Build` | Recommended |
+| `product_type_desc` | `CrowdStrike_Product_Type` | Recommended |
+| `tags` | `CrowdStrike_Tags` | Recommended |
+| `agent_version` | `CrowdStrike_Agent_Version` | Essential |
+| `first_seen` | `CrowdStrike_First_Seen` | Recommended |
+| `status` | `CrowdStrike_Status` | Essential |
+| `provision_status` | `CrowdStrike_Provision_Status` | Essential |
+| `reduced_functionality_mode` | `CrowdStrike_Reduced_Functionality_Mode` | Essential |
+| `safe_mode` | `CrowdStrike_Safe_Mode` | Recommended |
+| `device_policies` | `CrowdStrike_Policy_Information` | Optional |
+
+Confirm the names in your ClearPass endpoint dictionary before applying.
+Priorities describe reporting needs. A missing descriptive field leaves its
+previous value alone. The sync normalizes valid MACs, formats first seen
+in UTC and sorts tags and policy type/ID pairs. For example, a policy
+summary might contain `prevention=p1; sensor_update=s2`. Changing only a
+policy timestamp or list order causes no write. Tag or policy summaries
+over 1,000 characters are omitted and counted in the log. CrowdStrike
+fields always use their prefix, even in legacy mode, and are excluded
+from legacy attribute removal.
 
 ### Attributes for ClearPass roles
 
@@ -86,7 +181,8 @@ authentication sources or role mappings.
 For EAP-TLS, check the endpoint's `Known` status as well as the relevant
 source's serial and state. A serial can remain on a retired adapter or an
 inactive device. Provider fields reflect the last available inventory.
-A co-managed endpoint can remain Known through another active source.
+A co-managed endpoint can remain Known through another active owner.
+Exclude `CrowdStrike_Serial_Number` from EAP-TLS inventory lookups.
 
 Each suffix keeps its original spelling and capitalization. Spaces become
 underscores. For example, `Google Device ID` becomes `Chrome_Device_ID` and
@@ -178,7 +274,7 @@ and cannot be combined with `-RemoveLegacyAttributes`.
   source MAC, visible ClearPass serial attributes, and a confirmed MAC lookup
   404. One primary endpoint is created. Shared MACs cannot establish a new
   identity. Incomplete identities and contradictory serials still block changes.
-- A verified active source keeps a device Known. If all owners explicitly
+- A verified active owner keeps a device Known. If all owners explicitly
   report inactivity, the full sync can mark the endpoint Unknown immediately.
   Unrelated records remain untouched. The script never deletes endpoints or
   automatically consolidates ambiguous legacy duplicates.
@@ -186,15 +282,15 @@ and cannot be combined with `-RemoveLegacyAttributes`.
 ### Duplicate inventory serials
 
 The sync trims serials and compares them without regard to case. If a serial
-occurs more than once within any selected inventory, the entire group is
+occurs more than once within any selected owner inventory, the entire group is
 skipped, even when MACs and endpoint IDs match. No record in the group is created,
 updated or marked Unknown. Existing Known endpoints stay Known. Multiple
 serial attributes on the same endpoint count once when they agree.
 
-For a serial reported once by each of several sources, every pair must share
+For a serial reported once by each of several owners, every pair must share
 a current MAC exclusive to that serial or have both provider IDs verified on one serial-matched
 ClearPass endpoint. All other conflict checks still apply. Use an all-source
-preview to check for collisions across all three inventories.
+preview to check for collisions across all configured inventories.
 
 Filter the CSV for `DuplicateSerial=True`. Each affected inventory row shows
 its source, device name when available, `SourceId`, serial and reason. The log
@@ -233,14 +329,15 @@ record without a confirmed serial is left unchanged.
 
 ### Absence and failure handling
 
-Only unfiltered all-source applies with complete inventories can advance
-membership history. The first such apply establishes a baseline for observed
+Only unfiltered applies with all three complete owner inventories and no
+failed scans can advance membership history. Enabling or omitting Falcon
+leaves the owner baseline unchanged. The first such apply establishes a baseline for observed
 endpoints. Legacy records never verified by the combined job are held for
 review if absent. An absence starts a local timer. A subsequent complete scan
 must confirm absence after `-MissingGraceDays` (default 3). Even zero requires
 another observation. Action1 also needs a 404 for the original managed ID.
 An inventory drop exceeding `-MaxInventoryDropPercent` (default 20) in either
-Mosyle platform, Action1, or active ChromeOS devices suspends absence processing
+Mosyle platform, Action1 or active ChromeOS devices suspends absence processing
 and protects the previous baseline. Explicit inactivity is handled separately.
 
 Keep `-StateDirectory` (default `.sync-state` beside the script) private and
@@ -278,7 +375,7 @@ failed source never proves absence. Other verified active updates may continue.
   `SharedMacReview` flags current claims that require review. A serial with
   multiple shared adapters counts once. `PreviousStatus` is the prior ClearPass
   status. Look for `WouldMarkUnknown` in previews and `VerifiedMarkUnknown`
-  after writes. Use the full three-source preview to see cleanup decisions.
+  after writes. Use the full all-source preview to see cleanup decisions.
 - `-Action1RequestDelayMs` defaults to 2200 and `-ClearPassRequestDelayMs`
   defaults to 250 after writes. Read retries are bounded. A failed write or
   verification stops the run. Earlier verified changes are retained.

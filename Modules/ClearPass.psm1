@@ -4,7 +4,7 @@ foreach ($dependency in 'Device','Logging','Transport') {
 }
 $schema=Get-SyncAttributeSchema
 # Use the same MAC comparison for the original keys and their mapped names.
-$macFields=@{}
+$macFields=@{CrowdStrike_MAC_Address=$true}
 foreach ($provider in $schema.Fields.Values) {
     foreach ($key in $provider.Keys) {
         if ($key -in 'Mosyle wifi_mac_address','Mosyle ethernet_mac_address','Google MAC','Google ethernetMacAddress',
@@ -38,6 +38,11 @@ function ConvertFrom-ClearPassRow($Row) {
     if ($null -ne $Row.attributes -and !($Row.attributes -is [array] -and !$Row.attributes.Count)) {
         if ($Row.attributes -isnot [pscustomobject]) {throw 'Invalid endpoint attribute format.'}
         foreach ($p in $Row.attributes.PSObject.Properties) { $attrs[$p.Name]=$p.Value }
+        # Some PowerShell versions deserialize ISO timestamps as DateTime.
+        # Match the UTC string sent to ClearPass for snapshots and readback.
+        if ($attrs.CrowdStrike_First_Seen -is [datetime]) {
+            $attrs.CrowdStrike_First_Seen=$attrs.CrowdStrike_First_Seen.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'",[Globalization.CultureInfo]::InvariantCulture)
+        }
     }
     [pscustomobject]@{
         Id=[string]$Row.id; Status=[string]$Row.status; Mac=(ConvertTo-SyncMac $Row.mac_address)
@@ -134,6 +139,28 @@ function Test-SameSnapshot($Old,$Fresh) {
     return $true
 }
 
+function Test-CrowdStrikeTarget($Run,$Job) {
+    if ($Job.Goal -ne 'Known' -or $Job.Role -eq 'Secondary' -or !$Job.Serial -or
+        (Get-SerialKey $Job.Wanted.CrowdStrike_Serial_Number) -ne $Job.Serial) { return $false }
+
+    if ($Run.SupplementOnly) {
+        # No live owner scan. Only the previously verified endpoint can be patched.
+        if (!$Job.Endpoint -or $Job.Endpoint.Status -ne 'Known' -or $Job.Remove.Count -or
+            ($Job.Wanted.Keys -notlike 'CrowdStrike_*')) { return $false }
+        $owner=$Job.Endpoint.Identity
+    } else {
+        # A combined write must carry an owner identity independently of Falcon.
+        if ($Job.Endpoint) {
+            if ($Job.Endpoint.Status -notin 'Known','Unknown') { return $false }
+        } elseif (!$Run.CreateMissing -or !$Run.CanCreate -or !$Job.Mac) { return $false }
+        $owner=Get-SyncIdentity $Job.Wanted
+    }
+    foreach ($source in $schema.Ids.Keys) {
+        if ($owner.Ids[$source] -and (Get-SerialKey $owner.Serials[$source]) -eq $Job.Serial) { return $true }
+    }
+    return $false
+}
+
 function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
     $seen=@{}
     foreach ($job in ($Plan | Sort-Object Priority,Serial,Step)) {
@@ -144,6 +171,8 @@ function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
             $seen[$endpoint.Id]=$true
             $old=$endpoint.Attributes
         }
+        if (($Run.SupplementOnly -or $job.Wanted.ContainsKey('CrowdStrike_Serial_Number')) -and
+            !(Test-CrowdStrikeTarget $Run $job)) { throw 'Invalid CrowdStrike supplement target.' }
         $delta=Get-ClearPassDelta $old $job.Wanted
         $keys=@($delta.Keys | Sort-Object)
         # Only the planner's explicit allowlist can issue a ClearPass deletion

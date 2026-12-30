@@ -5,6 +5,7 @@ foreach ($dependency in 'Device','Logging','Action1') {
 
 $schema=Get-SyncAttributeSchema
 $serialFields=$schema.SerialFields
+# Only these inventories can establish identity, ownership or status.
 $sourceOrder=@('Mosyle','ChromeOS','Action1')
 
 function Test-GoogleMacModel([string]$Model) {
@@ -470,6 +471,86 @@ function Get-InactiveJob($Run,$Index,$Group,$Serial,$Endpoint,$History,$Collecte
     New-InventoryJob $Endpoint $Serial $label $Endpoint.Mac Unknown $wanted $reason '' 0
 }
 
+function Test-StoredActiveOwner($Endpoint,$Serial) {
+    # A CrowdStrike-only run has no live owner rows. Require a provider's
+    # serial, ID and active state on the Known endpoint itself.
+    $a=$Endpoint.Attributes
+    foreach ($source in $sourceOrder) {
+        if (!$Endpoint.Identity.Ids[$source] -or (Get-SerialKey $Endpoint.Identity.Serials[$source]) -ne $Serial) {continue}
+        if ($source -eq 'ChromeOS') {
+            if ((Test-GoogleMacModel $a.Chrome_Model) -or (Test-GoogleMacModel $a['Google Model'])) {continue}
+            $status=if ($a.Chrome_Status) { $a.Chrome_Status } else { $a['Google Status'] }
+            if ($status -eq 'ACTIVE') {return $true}
+        } else {
+            $old=if ($source -eq 'Action1') {'Action1IsDeleted'} else {'Mosyle is_deleted'}
+            $current=$schema.Fields[$source][$old]
+            $deleted=if ($a.ContainsKey($current)) { $a[$current] } else { $a[$old] }
+            if ([string]$deleted -in 'false','0') {return $true}
+        }
+    }
+    return $false
+}
+
+function Add-CrowdStrikeSupplement($Run,$Rows,$Index,$Plan) {
+    # Join on the owner's planned serial and final status. A create has no
+    # endpoint yet, and a promotion can still be Unknown in the snapshot.
+    $targets=@{}
+    foreach ($job in $Plan) {
+        if ($job.Goal -eq 'Known' -and $job.Role -ne 'Secondary') {
+            $targets[$job.Serial]=$job
+        }
+    }
+    $counts=@{}
+    foreach ($row in $Rows) {
+        if ($row.Serial) { $counts[$row.Serial]++ }
+    }
+    $matched=0
+    $skipped=0
+    $disputed=0
+    foreach ($row in $Rows) {
+        $sn=$row.Serial
+        if ($Run.Serial -and $Run.Serial -ne $sn) {continue}
+        $job=$targets[$sn]
+        $ep=$job.Endpoint
+        $reason=''
+        $action='Skipped'
+        if (!$sn) { $reason='No usable serial' }
+        elseif ($counts[$sn] -gt 1) { $reason='Duplicate serial in CrowdStrike. Supplement skipped' }
+        elseif ($row.State -ne 'Supplemental') { $action='Review'; $reason='Invalid CrowdStrike attributes' }
+        elseif ($Run.SupplementOnly) {
+            $records=$Index.BySerial[$sn]
+            if ($records.Count -eq 1 -and !$Index.Conflicts[$sn]) {
+                $candidate=$records[0]
+                if ($candidate.Status -eq 'Known' -and $candidate.Attributes['Mosyle MAC retired'] -notin 'true','1' -and
+                    (Test-StoredActiveOwner $candidate $sn)) { $ep=$candidate }
+            }
+        }
+        if (!$reason) {
+            if (!$job -and !$ep) { $reason='No verified Known inventory endpoint for CrowdStrike' }
+            elseif ($ep -and (($ep.Attributes.CrowdStrike_Serial_Number -and (Get-SerialKey $ep.Attributes.CrowdStrike_Serial_Number) -ne $sn) -or
+                ($ep.Attributes.CrowdStrike_Device_ID -and $ep.Attributes.CrowdStrike_Device_ID -cne $row.SourceId))) {
+                $action='Review'
+                $reason='Conflicting stored CrowdStrike identity. Supplement held'
+            }
+        }
+        if ($reason) {
+            if ($action -eq 'Review') { $disputed++ } else { $skipped++ }
+            Add-SyncResult -Run $Run -Source CrowdStrike -Serial $sn -Action $action -Reason $reason -Endpoint $ep `
+                -DeviceName $row.Name -SourceId $row.SourceId -DuplicateSerial:($sn -and $counts[$sn] -gt 1)
+            continue
+        }
+        if ($Run.SupplementOnly) {
+            $job=New-InventoryJob $ep $sn CrowdStrike $ep.Mac $ep.Status @{} 'CrowdStrike supplement by serial' $row.Name 3
+            $Plan.Add($job)
+        } else { $job.Source+=', CrowdStrike' }
+        foreach ($field in $schema.CrowdStrikeFields.Values) {
+            if ($row.Attributes.ContainsKey($field)) { $job.Wanted[$field]=$row.Attributes[$field] }
+        }
+        $matched++
+    }
+    Write-SyncLog $Run "CrowdStrike supplement | Matched=$matched | Skipped=$skipped | Review=$disputed"
+}
+
 function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
     $idx=Get-InventoryIndex $Run $Collected $Endpoints
     $plan=[Collections.Generic.List[object]]::new()
@@ -477,7 +558,9 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
     $Run.DuplicateRows=0
     $keys=@{}
     foreach ($s in $idx.Devices.Keys) { $keys[$s]=$true }
-    foreach ($s in $idx.BySerial.Keys) { $keys[$s]=$true }
+    if (!$Run.SupplementOnly) {
+        foreach ($s in $idx.BySerial.Keys) { $keys[$s]=$true }
+    }
     foreach ($sn in $keys.Keys) {
         if ($Run.Serial -and $sn -ne $Run.Serial) {continue}
         $group=$idx.Devices[$sn]
@@ -650,6 +733,7 @@ function New-SyncPlan($Run,$Collected,$Endpoints,$History,$Config) {
         }
     }
     foreach ($job in $plan) { Set-ProviderAttributes $Run $job }
+    if ($Collected.CrowdStrike) { Add-CrowdStrikeSupplement $Run $Collected.CrowdStrike.Rows $idx $plan }
     Write-SyncLog $Run "Duplicate serial groups=$($Run.DuplicateSerials) | Inventory rows skipped for duplicate serials=$($Run.DuplicateRows)"
     return ,$plan.ToArray()
 }

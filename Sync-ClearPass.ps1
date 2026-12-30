@@ -1,10 +1,14 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Reconcile Mosyle, Action1 and GAM 7 inventory with one ClearPass scan.
+    Reconcile Mosyle, Action1, GAM 7 and CrowdStrike with one ClearPass scan.
 .DESCRIPTION
     Default is preview. Use -Apply for writes and -CreateMissing for creation.
     Only a complete, unfiltered all-source apply can record absence or deactivate.
+.PARAMETER Source
+    Defaults to Mosyle, Action1, ChromeOS and, once configured, CrowdStrike.
+    CrowdStrike supplies attributes only. Selecting it alone limits updates
+    to existing Known endpoints with a verified stored inventory identity.
 .PARAMETER RemoveLegacyAttributes
     After migrating ClearPass roles, remove recognized old attribute names
     where the prefixed replacements already exist. Preview without -Apply.
@@ -19,12 +23,14 @@
 .EXAMPLE
     .\Sync-ClearPass.ps1 -Source Mosyle,Action1 -Serial ABC123
 .EXAMPLE
+    .\Sync-ClearPass.ps1 -Source CrowdStrike -FullLog -ExportCsv
+.EXAMPLE
     .\Sync-ClearPass.ps1 -CheckModules
     Reload local modules and check the planner and reporting features offline.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Mosyle','Action1','ChromeOS')][string[]]$Source=@('Mosyle','Action1','ChromeOS'),
+    [ValidateSet('Mosyle','Action1','ChromeOS','CrowdStrike')][string[]]$Source=@('Mosyle','Action1','ChromeOS'),
     [string]$Serial,
     [switch]$Apply,
     [switch]$CreateMissing,
@@ -53,7 +59,7 @@ if ($LegacyAttributesOnly -and $RemoveLegacyAttributes) {
 # A reused PowerShell session can keep modules from the previous deployment.
 # Reload dependencies before the modules that import them, including Transport.
 $loadedModules=[ordered]@{}
-foreach ($module in 'Logging','Device','Transport','Mosyle','Action1','ChromeOS','Inventory','ClearPass') {
+foreach ($module in 'Logging','Device','Transport','Mosyle','Action1','ChromeOS','CrowdStrike','Inventory','ClearPass') {
     $loadedModules[$module]=Import-Module (Join-Path $PSScriptRoot "Modules/$module.psm1") -Scope Local -Force -PassThru -ErrorAction Stop
 }
 $adapterPlanner=& $loadedModules.Inventory { Test-Path -LiteralPath 'Function:\Resolve-AdapterGroup' }
@@ -62,12 +68,16 @@ $logRetention=$loadedModules.Logging.ExportedFunctions.ContainsKey('Invoke-SyncL
 $providerAttributes=$loadedModules.Device.ExportedFunctions.ContainsKey('Get-SyncAttributeSchema') -and
     (& $loadedModules.Inventory { Test-Path -LiteralPath 'Function:\Set-ProviderAttributes' }) -and
     (& $loadedModules.ClearPass { Test-Path -LiteralPath 'Function:\Test-ProviderReadback' })
-$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | LogRetention=$logRetention | ProviderAttributes=$providerAttributes | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
+$falconSupport=$loadedModules.CrowdStrike.ExportedFunctions.ContainsKey('Get-CrowdStrikeInventory') -and
+    $providerAttributes -and (Get-SyncAttributeSchema).CrowdStrikeFields.Count -eq 19 -and
+    (& $loadedModules.Inventory { 'CrowdStrike' -notin $sourceOrder -and (Test-Path -LiteralPath 'Function:\Add-CrowdStrikeSupplement') }) -and
+    (& $loadedModules.ClearPass { Test-Path -LiteralPath 'Function:\Test-CrowdStrikeTarget' })
+$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | LogRetention=$logRetention | ProviderAttributes=$providerAttributes | CrowdStrike=$falconSupport | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
 if ($CheckModules) {
     Write-Output $moduleSummary
     foreach ($loaded in $loadedModules.Values) { Write-Output "$($loaded.Name) | $($loaded.Path)" }
 }
-if (!$adapterPlanner -or !$adapterReport -or !$logRetention -or !$providerAttributes) {
+if (!$adapterPlanner -or !$adapterReport -or !$logRetention -or !$providerAttributes -or !$falconSupport) {
     throw "Incompatible matching or reporting modules. Update the entire Modules folder beside this script. $moduleSummary"
 }
 if ($CheckModules) { return }
@@ -95,6 +105,9 @@ function Read-SyncSettings {
         $value=[Environment]::GetEnvironmentVariable($envNames[$key])
         if ($value) { $config[$key]=$value }
     }
+    # This pair belongs only to the GovCloud client. Never borrow a different login.
+    $config.CrowdStrikeClientId=([string]$localData.CrowdStrike.CrowdStrikeClientId).Trim()
+    $config.CrowdStrikeClientSecret=[string]$localData.CrowdStrike.CrowdStrikeClientSecret
     return $config
 }
 
@@ -116,7 +129,7 @@ function Save-SyncHistory($History,$Path) {
 
 $filter=Get-SerialKey $Serial
 if ($PSBoundParameters.ContainsKey('Serial') -and !$filter) {throw 'Supply a usable serial number.'}
-$requested=@('Mosyle','Action1','ChromeOS' | Where-Object {$_ -in $Source})
+$requested=@('Mosyle','Action1','ChromeOS','CrowdStrike' | Where-Object {$_ -in $Source})
 if (!$requested.Count) {throw 'Select at least one inventory source.'}
 $lock=$null
 $run=$null
@@ -138,13 +151,16 @@ try {
         Failed=@();Results=[Collections.Generic.List[object]]::new();EndpointCount=0;Action1Delay=$Action1RequestDelayMs
         AllSources=$false;AllowDeactivation=$false;AllowAbsence=$false;CanCreate=$false
     }
+    $stage='loading settings'
+    $config=Read-SyncSettings
+    $falconConfigured=[bool]($config.CrowdStrikeClientId -or $config.CrowdStrikeClientSecret)
+    if ($falconConfigured -and !$PSBoundParameters.ContainsKey('Source')) { $requested+='CrowdStrike' }
+    $run.SupplementOnly=($requested.Count -eq 1 -and $requested[0] -eq 'CrowdStrike')
     Write-SyncLog $run "$($run.Mode) | Sources=$($requested -join ',') | Serial=$filter | MaxPatches=$MaxPatches | CreateMissing=$CreateMissing"
     Write-SyncLog $run "Run log $($run.LogFile)"
     Write-SyncLog $run $moduleSummary
     Write-SyncLog $run "LegacyAttributesOnly=$LegacyAttributesOnly | RemoveLegacyAttributes=$RemoveLegacyAttributes"
     Invoke-SyncLogRetention $run $LogRetentionDays
-    $stage='loading settings'
-    $config=Read-SyncSettings
     $collected=@{}
     $counts=@{}
     $complete=$true
@@ -155,6 +171,7 @@ try {
                 'Mosyle' { Get-MosyleInventory $run $config }
                 'Action1' { Get-Action1Inventory $run $config $DataLevel $Action1RequestDelayMs $InventoryReports $InventoryReportId }
                 'ChromeOS' { Get-ChromeOSInventory $run $GamPath }
+                'CrowdStrike' { Get-CrowdStrikeInventory $run $config }
             }
             if (!$result.Rows.Count) {throw 'Empty source inventory.'}
             $collected[$provider]=$result
@@ -168,12 +185,13 @@ try {
                 'Mosyle' {'Check Manager API credentials and completeness of both iOS and Mac inventory.'}
                 'Action1' {'Check the organization, OAuth credentials and managed endpoint list.'}
                 'ChromeOS' {'Check GAM 7, the running account, credentials and CSV column names.'}
+                'CrowdStrike' {'Check the GovCloud client credentials, Hosts read scope and host pagination.'}
             }
             Write-SyncLog $run "$provider failed at line $($_.InvocationInfo.ScriptLineNumber) ($($_.Exception.GetType().Name), HTTP $([int]$_.Exception.Response.StatusCode)). No deactivations this run. $hint" ERROR
         }
     }
     if (!$collected.Count) { throw 'No usable inventories.' }
-    $run.AllSources=($collected.Count -eq 3)
+    $run.AllSources=(!$run.Failed.Count -and $collected.Mosyle -and $collected.Action1 -and $collected.ChromeOS)
     $run.AllowDeactivation=($run.AllSources -and !$filter -and $complete)
     $run.AllowAbsence=$run.AllowDeactivation
     $stage='reading prior inventory'
