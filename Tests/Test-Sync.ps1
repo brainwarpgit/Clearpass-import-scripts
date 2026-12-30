@@ -121,7 +121,13 @@ function global:Invoke-WebRequest {
     if ($route -match '^(PATCH /api/endpoint/\d+|POST /api/endpoint)$') {
         $lab.writes.Add($payload)
         if ($payload.attributes) {
-            foreach ($p in $payload.attributes.PSObject.Properties) { $result.attributes[$p.Name]=$p.Value }
+            foreach ($p in $payload.attributes.PSObject.Properties) {
+                if ($p.Value -eq '--For-Delete--') {
+                    if (!$lab.IgnoreRemoval) { $result.attributes.Remove($p.Name) }
+                } else { $result.attributes[$p.Name]=$p.Value }
+            }
+            if ($lab.AddSerial) { $result.attributes.Chrome_Serial_Number='CONFLICT' }
+            if ($lab.LoseCustom) { $result.attributes.Remove('Original') }
         }
         if ($lab.BadWrite) { $result.status='Disabled' }
     }
@@ -150,7 +156,7 @@ try {
     }
     Reset-Lab
     $moduleCheck=@(& $subject -CheckModules -LogDirectory $logs -StateDirectory $stateDir)
-    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True .+LogRetention=True' -and $moduleCheck -match 'Inventory\.psm1$' -and
+    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True .+LogRetention=True .+ProviderAttributes=True' -and $moduleCheck -match 'Inventory\.psm1$' -and
         !$SyncLab.calls.Count -and !(Test-Path $logs) -and !(Test-Path $stateDir)) 'Module checks must finish before settings, logging and network access'
     # Replace the files after a successful import. A cached module would mask the
     # incompatible deployment, and a second cached import would hide the repair.
@@ -164,6 +170,18 @@ try {
         $null=& $subject -CheckModules
     }
     Write-Host 'PASS offline module check, same-session reload and mismatched deployment protection'
+    $deviceModule=Import-Module (Join-Path $tmp 'Modules/Device.psm1') -PassThru -Force
+    $fields=(& $deviceModule { Get-SyncAttributeSchema }).Fields
+    $sizes=@{Action1=22;Mosyle=17;ChromeOS=14}
+    foreach ($source in $sizes.Keys) {
+        $map=$fields[$source]
+        Assert-Test ($map.Count -eq $sizes[$source]) "Unexpected $source attribute count"
+        foreach ($legacy in $map.Keys) {
+            $expected=($legacy -creplace '^Google ', 'Chrome_') -creplace '^Action1', 'Action1_'
+            Assert-Test ($map[$legacy] -ceq $expected.Replace(' ','_')) "Changed suffix or capitalization for $legacy"
+        }
+    }
+    Write-Host 'PASS exact source suffixes and capitalization for all 53 attributes'
     @'
 @{
     ClearPassClientId='test-client'
@@ -180,21 +198,109 @@ try {
     Assert-Test (@($SyncLab.calls | Where-Object {$_ -eq 'GET /api/endpoint'}).Count -eq 1 -and @($SyncLab.calls | Where-Object {$_ -eq 'POST /api/oauth'}).Count -eq 1) 'Expected one list and one ClearPass login.'
     Assert-Test (!(Get-ChildItem $stateDir -Filter '*.xml') -and (Get-ChildItem $logs -Filter '*.csv')) 'Dry run history or report mismatch.'
     Invoke-Lab @{Apply=$true;DataLevel='Full';InventoryReportId='custom'}
-    Assert-Test ($SyncLab.writes.Count -eq 3 -and $SyncLab.cp['2'].attributes['Inventory Source'] -eq 'Mosyle, Action1' -and $SyncLab.cp['2'].attributes.Action1AssetTag -eq 'report-tag') 'Co-management and reports'
-    Assert-Test ($SyncLab.cp['3'].attributes['Google Device ID'] -eq 'g-c' -and $SyncLab.cp['3'].status -eq 'Known') 'ChromeOS attributes'
-    Assert-Test (@($SyncLab.cp['1'].attributes.Keys | Where-Object {$_ -like 'Mosyle *'}).Count -eq 17) 'Mosyle schema'
+    Assert-Test ($SyncLab.writes.Count -eq 3 -and $SyncLab.cp['2'].attributes.Mosyle_serial_number -eq 'B200' -and $SyncLab.cp['2'].attributes.Action1_SerialNumber -eq 'B200' -and $SyncLab.cp['2'].attributes.Action1_AssetTag -eq 'report-tag') 'Co-management and reports'
+    Assert-Test ($SyncLab.cp['3'].attributes.Chrome_Device_ID -eq 'g-c' -and $SyncLab.cp['3'].status -eq 'Known') 'ChromeOS attributes'
+    Assert-Test (@($SyncLab.cp['1'].attributes.Keys | Where-Object {$_ -like 'Mosyle_*'}).Count -eq 17) 'Mosyle schema'
+    foreach ($write in $SyncLab.writes) {
+        Assert-Test (!($write.attributes.PSObject.Properties.Name -notmatch '^(Action1|Mosyle|Chrome)_')) 'Only source-prefixed keys belong in a new write'
+    }
+    Assert-Test ($SyncLab.cp['1'].attributes.Keys -ccontains 'Mosyle_serial_number' -and
+        $SyncLab.cp['2'].attributes.Keys -ccontains 'Action1_SerialNumber' -and
+        $SyncLab.cp['3'].attributes.Keys -ccontains 'Chrome_Serial_Number') 'Write the exact role lookup keys'
+    $SyncLab.cp['3'].attributes.Chrome_MAC='00:11:22:33:44:04'
+    $SyncLab.cp['1'].attributes.Mosyle_wifi_mac_address='001122334401'
     Invoke-Lab @{Apply=$true;InventoryReportId='custom'}
-    Assert-Test ($SyncLab.writes.Count -eq 0) 'Idempotent rerun'
+    Assert-Test ($SyncLab.writes.Count -eq 0) 'A rerun with equivalent MAC formatting must not write again'
     Write-Host 'PASS shared scan, preview, merged providers, Action1 reports, readback and idempotence'
+    Reset-Lab
+    Invoke-Lab @{Apply=$true;LegacyAttributesOnly=$true;RemoveLegacyAttributes=$true} 'Choose either'
+    Assert-Test (!$SyncLab.calls.Count) 'Incompatible switches must stop before service access'
+    # Simulate a mixed deployment, including a co-managed endpoint and the
+    # old Google-only record layout with no generic serial or current MAC.
+    Invoke-Lab @{Apply=$true;LegacyAttributesOnly=$true}
+    $tablet=$SyncLab.cp['1'].attributes
+    $shared=$SyncLab.cp['2'].attributes
+    $chrome=$SyncLab.cp['3'].attributes
+    $chrome.Remove('Serial Number')
+    $chrome['Inventory Serial Number']='C300'
+    $chrome['Inventory Active']='true'
+    $chrome['Inventory Device Model']='Chromebook'
+    $chrome['Inventory Source']='ChromeOS'
+    $chrome['Inventory OS']='ChromeOS'
+    $chrome['Inventory OS Version']='130'
+    $chrome['Inventory Device Name']='old'
+    $chrome['Inventory Asset Tag']='C-tag'
+    $chrome['Inventory Custom']='preserve'
+    $chrome['Google Custom']='preserve'
+    $chrome['Chrome_Custom']='preserve'
+    $shared['Inventory Source']='Mosyle, Action1'
+    $shared['Action1OsBuild']='26100.4000'
+    $SyncLab.action[0] | Add-Member NoteProperty os_build '26100'
+    $SyncLab.google[0].macAddress=''
+    Invoke-Lab @{RemoveLegacyAttributes=$true}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -notmatch 'Remove (Google|Inventory|Mosyle|Action1)' -and
+        $TestOutput -match 'Chrome_Serial_Number') 'Never remove legacy fields before the new identities are present'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.writes.Count -eq 3 -and $shared.Action1_OsBuild -eq '26100.4000' -and
+        $chrome.Chrome_MAC -eq '001122334404' -and $chrome.Chrome_Serial_Number -eq 'C300' -and
+        $chrome['Google Serial Number'] -and $chrome['Inventory Active']) 'Stage new keys alongside old values and retain historical adapters and precise builds'
+    Invoke-Lab @{Apply=$true}
+    Assert-Test (!$SyncLab.writes.Count) 'An unchanged staging run must not write again'
+    $SyncLab.FailGam=$true
+    Invoke-Lab @{Apply=$true;RemoveLegacyAttributes=$true} 'Partial sync'
+    Assert-Test (!$SyncLab.writes.Count -and $shared.Action1SerialNumber -and $tablet['Mosyle serial_number']) 'A failed source must suspend removals'
+    $SyncLab.FailGam=$false
+    Invoke-Lab @{RemoveLegacyAttributes=$true;ExportCsv=$true}
+    $csv=Get-ChildItem $logs -Filter '*.csv' | Sort-Object Name -Descending | Select-Object -First 1
+    $cleanupRow=Import-Csv -LiteralPath $csv.FullName | Where-Object Serial -eq 'C300'
+    Assert-Test (!$SyncLab.writes.Count -and $cleanupRow.Fields -match 'Remove Google Serial Number' -and
+        $cleanupRow.Fields -match 'Remove Inventory Source' -and $cleanupRow.Fields -notmatch 'Custom') 'Preview and CSV should name only planned removals'
+    Invoke-Lab @{Apply=$true;RemoveLegacyAttributes=$true;Source='Mosyle';Serial='B200'}
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and !$shared['Mosyle serial_number'] -and $shared.Action1SerialNumber -and
+        $shared['Inventory Source'] -and $tablet['Mosyle serial_number']) 'A scoped cleanup must preserve other owners, shared fields and unrelated devices'
+    $SyncLab.google[0].osVersion='131'
+    Invoke-Lab @{Apply=$true;RemoveLegacyAttributes=$true}
+    Assert-Test ($SyncLab.writes.Count -eq 3 -and $chrome.Chrome_OS_Version -eq '131' -and
+        !($chrome.Keys -match '^(Google|Inventory) (?!Custom)') -and $chrome['Inventory Custom'] -and
+        $chrome['Google Custom'] -and $chrome.Chrome_Custom -and $chrome.Original -and
+        $tablet['Serial Number'] -eq 'A100' -and !$tablet['Mosyle deviceudid'] -and
+        !$shared['Inventory Source'] -and !$shared.Action1SerialNumber -and $shared.Mosyle_serial_number -and
+        $shared.Action1_SerialNumber) 'Combine current updates and allowlisted removals in one verified PATCH per endpoint'
+    Invoke-Lab @{Apply=$true;RemoveLegacyAttributes=$true}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Unchanged=3') 'Prefixed-only serial matches should converge without duplicate writes'
+    $SyncLab.google[0].status='DISABLED'
+    $SyncLab.google+=[pscustomobject]@{deviceId='g-new';serialNumber='NEW';status='ACTIVE';macAddress='001122334455'}
+    Invoke-Lab @{Apply=$true}
+    Assert-Test ($SyncLab.cp['3'].status -eq 'Unknown' -and $chrome.Chrome_Status -eq 'DISABLED' -and
+        !$chrome['Google Status']) 'Ownership and retirement must still work with only prefixed keys'
+    Write-Host 'PASS staged provider migration, scoped cleanup, optional values, CSV, convergence and prefixed-only retirement'
+    Reset-Lab
+    $SyncLab.ios[0].device_name='--For-Delete--'
+    Invoke-Lab @{Apply=$true;RemoveLegacyAttributes=$true;Serial='A100'}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Review') 'A provider value cannot issue an attribute deletion'
+    Reset-Lab
+    $SyncLab.cp['1'].attributes['Mosyle deviceudid']='old-uid'
+    $SyncLab.cp['1'].attributes.Mosyle_deviceudid='uid-a'
+    Invoke-Lab @{Apply=$true;RemoveLegacyAttributes=$true;Serial='A100'}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Conflicting serial, source ID or MAC') 'A new ID cannot mask a different legacy ID'
+    foreach ($failure in 'IgnoreRemoval','AddSerial','LoseCustom') {
+        Reset-Lab
+        Invoke-Lab @{Apply=$true;Serial='A100'}
+        $SyncLab.cp['1'].attributes['Inventory Active']='true'
+        $SyncLab[$failure]=$true
+        Invoke-Lab @{Apply=$true;RemoveLegacyAttributes=$true;Serial='A100'} 'Failed during ClearPass execution'
+        Assert-Test ($SyncLab.writes.Count -eq 1 -and $TestOutput -match 'Failed=1') "Failed migration readback must stop without retry for $failure"
+    }
+    Write-Host 'PASS mixed ID conflicts, ignored deletions, conflicting readback and unrelated attribute protection'
     Reset-Lab
     $SyncLab.ios[0].wifi_mac_address='00:11:22:33:44:77'
     Invoke-Lab @{Apply=$true;CreateMissing=$true;Serial=' a100 '}
-    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['1'].mac_address -eq '00:11:22:33:44:01' -and $SyncLab.cp['1'].attributes.'Mosyle wifi_mac_address' -eq '00:11:22:33:44:77' -and !$SyncLab.cp['99']) 'Moving Wi-Fi MAC should update the same endpoint.'
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['1'].mac_address -eq '00:11:22:33:44:01' -and $SyncLab.cp['1'].attributes.Mosyle_wifi_mac_address -eq '00:11:22:33:44:77' -and !$SyncLab.cp['99']) 'Moving Wi-Fi MAC should update the same endpoint.'
     $SyncLab.ios[0].wifi_mac_address='broken'
     $SyncLab.ios[0].Remove('ethernet_mac_address')
     $SyncLab.ios[0].device_name='Changed'
     Invoke-Lab @{Apply=$true;Source='Mosyle';CreateMissing=$true;Serial='A100'}
-    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['1'].attributes.'Mosyle device_name' -eq 'Changed' -and !$SyncLab.writes[0].attributes.'Mosyle wifi_mac_address' -and !($SyncLab.calls -match 'GAM|api/3.0')) 'Serial-only update and scope'
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['1'].attributes.Mosyle_device_name -eq 'Changed' -and !$SyncLab.writes[0].attributes.Mosyle_wifi_mac_address -and !($SyncLab.calls -match 'GAM|api/3.0')) 'Serial-only update and scope'
     Reset-Lab
     $SyncLab.cp['1'].attributes.Remove('Serial Number')
     Invoke-Lab @{Apply=$true;Source=@('Mosyle','Action1');Serial='A100';LegacyAttributesOnly=$true}
@@ -209,7 +315,7 @@ try {
     Invoke-Lab @{Apply=$true;Serial='A100';CreateMissing=$true} 'Failed during ClearPass execution'
     Assert-Test (!$SyncLab.writes.Count) '403 must not create'
     Write-Host 'PASS serial first, MAC fallback, scoped run, legacy attributes, 404 and 403'
-    foreach ($serialKey in 'Action1SerialNumber','Google Serial Number','Mosyle serial_number','Inventory Serial Number') {
+    foreach ($serialKey in 'Action1SerialNumber','Google Serial Number','Mosyle serial_number','Inventory Serial Number','Mosyle_serial_number','Chrome_Serial_Number','Action1_SerialNumber') {
         Reset-Lab
         $SyncLab.cp['1'].attributes[$serialKey]='OTHER'
         Invoke-Lab @{Apply=$true;Serial='A100';CreateMissing=$true}
@@ -229,7 +335,7 @@ try {
     $SyncLab.google[0].macAddress='001122334401'
     $SyncLab.cp.Remove('3')
     Invoke-Lab @{Apply=$true;CreateMissing=$true}
-    Assert-Test (!$SyncLab.cp['99'] -and $SyncLab.cp['1'].attributes['Mosyle serial_number'] -eq 'A100' -and $TestOutput -match 'No serial match or uncontested adapter') 'A shared adapter must never authorize creation or a MAC fallback'
+    Assert-Test (!$SyncLab.cp['99'] -and $SyncLab.cp['1'].attributes.Mosyle_serial_number -eq 'A100' -and $TestOutput -match 'No serial match or uncontested adapter') 'A shared adapter must never authorize creation or a MAC fallback'
     Reset-Lab
     $SyncLab.cp['1'].status='Disabled'
     $SyncLab.cp['2'].attributes['Mosyle deviceudid']='changed'
@@ -283,7 +389,7 @@ try {
     Assert-Test (!$SyncLab.writes.Count -and !($SyncLab.calls -match 'endpoint/mac-address/') -and $TestOutput -match 'Skipped=2') 'A duplicate must never create or use MAC fallback even in a scoped run'
     $SyncLab.action[0].serial='NEW-001'
     Invoke-Lab @{Apply=$true;CreateMissing=$true;Source='Action1';Serial='NEW-001'}
-    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['99'].attributes.Action1SerialNumber -eq 'NEW-001') 'A unique corrected serial with no conflicting record is eligible on the next scan'
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['99'].attributes.Action1_SerialNumber -eq 'NEW-001') 'A unique corrected serial with no conflicting record is eligible on the next scan'
     Reset-Lab
     $SyncLab.ios+=@{os='ios';deviceudid='uid-copy';serial_number='B200';is_deleted=$true}
     Invoke-Lab @{Apply=$true;CreateMissing=$true;Serial='B200'}
@@ -302,7 +408,7 @@ try {
     Assert-Test (!$SyncLab.writes.Count) 'One matching provider ID is insufficient'
     $SyncLab.cp['2'].attributes['Mosyle deviceudid']='uid-b'
     Invoke-Lab @{Apply=$true;Serial='B200'}
-    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['2'].attributes['Inventory Source'] -eq 'Mosyle, Action1') 'Two verified IDs on one serial-matched endpoint can confirm co-management'
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $SyncLab.cp['2'].attributes.Mosyle_serial_number -eq 'B200' -and $SyncLab.cp['2'].attributes.Action1_SerialNumber -eq 'B200') 'Two verified IDs on one serial-matched endpoint can confirm co-management'
     Reset-Lab
     $SyncLab.cp['5']=New-TestEndpoint 5 '00:11:22:33:55:77' '' Known
     $SyncLab.cp['5'].attributes['Action1 Serial Number']=' a100 '
@@ -320,7 +426,7 @@ try {
     $report=@(Import-Csv -LiteralPath $csv.FullName | Where-Object {$_.Serial -eq 'A100'})
     Assert-Test (!$SyncLab.writes.Count -and $report.Count -eq 2 -and $report[0].AdapterRole -eq 'Primary' -and $report[0].EndpointId -eq '1' -and $report[1].AdapterRole -eq 'Secondary' -and $report[1].PrimaryEndpointId -eq '1' -and $report[1].Action -eq 'WouldMarkUnknown') 'Preview should show the retained Wi-Fi primary and the wired cleanup'
     Invoke-Lab @{Apply=$true;MaxPatches=1} 'Partial sync'
-    Assert-Test ($SyncLab.cp['1'].attributes.'Mosyle ethernet_mac_address' -eq '00:11:22:33:44:02' -and $SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.writes.Count -eq 1) 'Write cap must preserve the secondary when only the primary fits'
+    Assert-Test ($SyncLab.cp['1'].attributes.Mosyle_ethernet_mac_address -eq '00:11:22:33:44:02' -and $SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.writes.Count -eq 1) 'Write cap must preserve the secondary when only the primary fits'
     Invoke-Lab @{Apply=$true}
     Assert-Test ($SyncLab.cp['1'].status -eq 'Known' -and $SyncLab.cp['5'].status -eq 'Unknown' -and $SyncLab.cp['5'].attributes.Count -eq 2 -and $SyncLab.writes[0].status -eq 'Unknown' -and !$SyncLab.writes[0].attributes) 'Cleanup changes only secondary status after primary metadata is consolidated'
     Assert-Test ($SyncLab.calls.Contains('GET /api/endpoint/1') -and $TestOutput -match 'VerifiedMarkUnknown.+AdapterRole=Secondary') 'Even an unchanged primary must be refreshed before cleanup'
@@ -330,7 +436,7 @@ try {
     Set-TestAdapters
     $SyncLab.cp['1'].status='Unknown'
     Invoke-Lab @{Apply=$true}
-    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['1'].status -eq 'Unknown' -and $SyncLab.cp['5'].attributes.'Mosyle wifi_mac_address') 'An existing Known current adapter takes precedence over Unknown Wi-Fi'
+    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['1'].status -eq 'Unknown' -and $SyncLab.cp['5'].attributes.Mosyle_wifi_mac_address) 'An existing Known current adapter takes precedence over Unknown Wi-Fi'
     Reset-Lab
     Set-TestAdapters
     $SyncLab.cp['5'].mac_address='00:11:22:33:55:55'
@@ -341,7 +447,7 @@ try {
     Set-TestAdapters
     $SyncLab.cp['5'].attributes.Remove('Serial Number')
     Invoke-Lab @{Apply=$true}
-    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and !$SyncLab.cp['5'].attributes.'Mosyle deviceudid' -and $SyncLab.cp['1'].attributes.'Mosyle deviceudid' -eq 'uid-a' -and $TestOutput -match 'Additional MAC match') 'An unverified MAC-only neighbor cannot displace a unique serial or be demoted'
+    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and !$SyncLab.cp['5'].attributes.Mosyle_deviceudid -and $SyncLab.cp['1'].attributes.Mosyle_deviceudid -eq 'uid-a' -and $TestOutput -match 'Additional MAC match') 'An unverified MAC-only neighbor cannot displace a unique serial or be demoted'
     foreach ($case in 'foreignId','otherSerial','otherOwner','disabled','shared','tie','unverified','partial','filtered','failure') {
         Reset-Lab
         Set-TestAdapters
@@ -393,7 +499,7 @@ try {
     $SyncLab.cp['5']=New-TestEndpoint 5 '00:11:22:33:55:11' 'WINDOWS1' Unknown
     $SyncLab.cp['6']=New-TestEndpoint 6 '00:11:22:33:55:12' 'WINDOWS1' Known
     Invoke-Lab @{Apply=$true;CreateMissing=$true}
-    Assert-Test ($SyncLab.cp['5'].status -eq 'Unknown' -and $SyncLab.cp['6'].status -eq 'Known' -and $SyncLab.cp['6'].attributes.Action1EndpointId -eq 'a1-b' -and $TestOutput -match 'AlreadyUnknown=1') 'Action1 preserves a unique Known adapter when the interface types are unavailable'
+    Assert-Test ($SyncLab.cp['5'].status -eq 'Unknown' -and $SyncLab.cp['6'].status -eq 'Known' -and $SyncLab.cp['6'].attributes.Action1_EndpointId -eq 'a1-b' -and $TestOutput -match 'AlreadyUnknown=1') 'Action1 preserves a unique Known adapter when the interface types are unavailable'
     $SyncLab.cp['5'].status='Known'
     Invoke-Lab @{Apply=$true}
     Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['6'].status -eq 'Known' -and $TestOutput -match 'No unique primary adapter') 'Two equally qualified Action1 records require review'
@@ -428,7 +534,7 @@ try {
     Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['6'].status -eq 'Known') 'No cleanup on a source-only run'
     Invoke-Lab @{Apply=$true;CreateMissing=$true}
     Assert-Test ($SyncLab.cp['3'].status -eq 'Known' -and $SyncLab.cp['5'].status -eq 'Unknown' -and $SyncLab.cp['6'].status -eq 'Unknown' -and !$SyncLab.cp['99']) 'Retire verified inactive devices without affecting the active owner or creating absent records'
-    Assert-Test ($SyncLab.cp['5'].attributes.'Google Status' -eq 'DISABLED' -and $SyncLab.cp['6'].attributes.'Google Status' -eq 'DEPROVISIONED' -and $SyncLab.cp['6'].attributes.'Inventory Active' -eq 'false' -and $TestOutput -match 'VerifiedMarkUnknown=2') 'Verify both Google retirement statuses'
+    Assert-Test ($SyncLab.cp['5'].attributes.Chrome_Status -eq 'DISABLED' -and $SyncLab.cp['6'].attributes.Chrome_Status -eq 'DEPROVISIONED' -and !$SyncLab.cp['6'].attributes.ContainsKey('Inventory Active') -and $TestOutput -match 'VerifiedMarkUnknown=2') 'Verify both Google retirement statuses'
     Invoke-Lab @{Apply=$true}
     Assert-Test (!$SyncLab.writes.Count) 'Already cleaned-up devices are idempotent'
     Reset-Lab
@@ -478,14 +584,14 @@ try {
     Assert-Test ($excluded.Count -eq 4 -and @($excluded | Where-Object {$_.Action -ne 'Skipped' -or $_.Sources -ne 'ChromeOS' -or !$_.GoogleStatus -or !$_.SourceId -or $_.DuplicateSerial -ne 'False'}).Count -eq 0) 'Log each Google Mac as an expected skip with its original status and ID'
     Assert-Test ($TestOutput -match 'Warnings=0' -and $TestOutput -match 'WouldUpdate=4' -and $TestOutput -match 'SharedReportedMac=0' -and !($SyncLab.calls -match 'endpoint/mac-address/')) 'No Mac creation, duplicate group, warning or shared adapter claim from GAM'
     Invoke-Lab @{Apply=$true;CreateMissing=$true}
-    Assert-Test ($SyncLab.cp['2'].status -eq 'Known' -and $SyncLab.cp['2'].attributes.'Inventory Source' -eq 'Mosyle, Action1' -and !$SyncLab.cp['2'].attributes.'Google Device ID') 'Ignore deprovisioned Google Mac when other sources verify the device'
-    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['5'].attributes.'Inventory Source' -eq 'Action1' -and !$SyncLab.cp['5'].attributes.'Google Status') 'An active Google Mac must not block an independent Action1 match'
+    Assert-Test ($SyncLab.cp['2'].status -eq 'Known' -and $SyncLab.cp['2'].attributes.Mosyle_deviceudid -eq 'uid-b' -and $SyncLab.cp['2'].attributes.Action1_EndpointId -eq 'a1-b' -and !$SyncLab.cp['2'].attributes.Chrome_Device_ID) 'Ignore deprovisioned Google Mac when other sources verify the device'
+    Assert-Test ($SyncLab.cp['5'].status -eq 'Known' -and $SyncLab.cp['5'].attributes.Action1_EndpointId -eq 'pc-4' -and !$SyncLab.cp['5'].attributes.Chrome_Status) 'An active Google Mac must not block an independent Action1 match'
     Assert-Test ($SyncLab.cp['3'].status -eq 'Known' -and !$SyncLab.cp['99'] -and $SyncLab.writes.Count -eq 4) 'Keep a provisioned Chromebook eligible regardless of last sync time'
     Invoke-Lab @{Apply=$true;Source='ChromeOS';Serial='NEW-MAC';CreateMissing=$true}
     Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Skipped=1' -and $TestOutput -notmatch 'OTHER-MAC') 'Respect the serial filter when logging excluded Macs'
     $SyncLab.cp.Remove('3')
     Invoke-Lab @{Apply=$true;Source='ChromeOS';Serial='C300';CreateMissing=$true}
-    Assert-Test ($SyncLab.cp['99'].status -eq 'Known' -and $SyncLab.cp['99'].attributes.'Google Serial Number' -eq 'C300') 'An old last sync must not prevent eligible Chromebook creation'
+    Assert-Test ($SyncLab.cp['99'].status -eq 'Known' -and $SyncLab.cp['99'].attributes.Chrome_Serial_Number -eq 'C300') 'An old last sync must not prevent eligible Chromebook creation'
     Reset-Lab
     Add-TestChromebook 5 M500 ACTIVE '001122335505'
     Add-TestChromebook 6 M600 ACTIVE '001122335506'
@@ -507,7 +613,7 @@ try {
     $SyncLab.action[0].mac_addresses=@('00:11:22:33:55:90')
     $SyncLab.google+=[pscustomobject]@{deviceId='g-old';serialNumber='B200';status='ACTIVE';model='MacBookAir8,1';macAddress='001122334403'}
     Invoke-Lab @{Apply=$true}
-    Assert-Test ($SyncLab.cp['2'].attributes.'Inventory Source' -eq 'Mosyle' -and $SyncLab.cp['2'].status -eq 'Known') 'A Google Mac must leave sole ownership with Mosyle'
+    Assert-Test ($SyncLab.cp['2'].attributes.Mosyle_deviceudid -eq 'uid-b' -and !$SyncLab.cp['2'].attributes.Chrome_Device_ID -and $SyncLab.cp['2'].status -eq 'Known') 'A Google Mac must leave sole ownership with Mosyle'
     $SyncLab.mac[0].serial_number='OTHER'
     $SyncLab.mac[0].deviceudid='uid-other'
     $SyncLab.mac[0].wifi_mac_address='00:11:22:33:55:91'
@@ -542,7 +648,7 @@ try {
     Invoke-Lab @{Apply=$true;Source='Mosyle'}
     Assert-Test (!$SyncLab.writes.Count) 'Filtered sources must not demote'
     Invoke-Lab @{Apply=$true;MaxPatches=1} 'Partial sync'
-    Assert-Test ($SyncLab.cp['1'].status -eq 'Unknown' -and $SyncLab.cp['1'].attributes.'Mosyle is_deleted' -eq 'true' -and $SyncLab.cp['2'].status -eq 'Known') 'Prioritize explicit deletions and protect co-owned serials'
+    Assert-Test ($SyncLab.cp['1'].status -eq 'Unknown' -and $SyncLab.cp['1'].attributes.Mosyle_is_deleted -eq 'true' -and $SyncLab.cp['2'].status -eq 'Known') 'Prioritize explicit deletions and protect co-owned serials'
     Reset-Lab
     Invoke-Lab @{Apply=$true}
     $SyncLab.ios[0].serial_number='REPLACEMENT'
@@ -597,7 +703,7 @@ try {
             Assert-Test ($SyncLab.cp['6'].status -eq 'Known' -and !($SyncLab.calls -match '^PATCH /api/endpoint/(3|6)$')) 'A late provider failure must hold both adapter jobs'
         } else {
             Invoke-Lab @{Apply=$true;MissingGraceDays=0}
-            Assert-Test ($SyncLab.cp['5'].status -eq 'Unknown' -and $SyncLab.cp['5'].attributes.Action1IsDeleted -eq 'true' -and $SyncLab.calls -contains 'GET /api/3.0/endpoints/managed/org/a1-b') 'Action1 needs explicit old ID 404'
+            Assert-Test ($SyncLab.cp['5'].status -eq 'Unknown' -and $SyncLab.cp['5'].attributes.Action1_IsDeleted -eq 'true' -and $SyncLab.calls -contains 'GET /api/3.0/endpoints/managed/org/a1-b') 'Action1 needs explicit old ID 404'
             Assert-Test ($SyncLab.cp['6'].status -eq 'Unknown') 'Verified provider removal does not block independent cleanup'
         }
     }

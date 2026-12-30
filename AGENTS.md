@@ -16,8 +16,13 @@ sequence from the combined sync.
   Targeted lookups for detail, preflight and verification are still required.
 - Keep normalization in `Modules/Device.psm1`, matching and planning in
   `Modules/Inventory.psm1`, endpoint requests in `Modules/ClearPass.psm1` and
-  logging in `Modules/Logging.psm1`. Keep existing source-specific attribute
-  names and capitalization. Common inventory attributes are additive.
+  logging in `Modules/Logging.psm1`. Use the explicit attribute map in
+  `Modules/Device.psm1` for ClearPass writes. Keep each source's fields
+  separate under `Action1_`, `Mosyle_` and `Chrome_` on the same endpoint.
+  Preserve the original provider-specific ClearPass suffix and capitalization.
+  Replace spaces with underscores and change the Google prefix to `Chrome_`.
+  Preserve the API field names at collection time. Do not generate shared
+  `Inventory ...` copies.
 - Default to preview. Only `-Apply` permits writes, and new endpoints also need
   `-CreateMissing`. Respect the global write cap. Partial runs must be visible
   in the log and return a failure to the calling scheduler.
@@ -37,8 +42,8 @@ use Windows PowerShell 5.1 where available and report if it could not be tested.
 ## Device fields
 
 Request the following fields from Mosyle, preserving the spelling and casing
-shown. For Action1 and ChromeOS, map each available equivalent to the same field
-name. Leave unavailable values unset.
+shown. Collect available equivalents from Action1 and ChromeOS using each
+provider's own names. Leave unavailable values unset.
 
 ```text
 deviceudid
@@ -65,12 +70,14 @@ is_deleted
 1. Normalize serials and reject missing, blank and placeholder values. Log the
    source, an available device ID or name, and why the row was skipped. Reserve
    its source ID and valid MACs to prevent another device claiming them.
-2. Compare `Serial Number`, `Mosyle serial_number`, `Action1SerialNumber`,
-   `Google Serial Number`, their legacy aliases and `Inventory Serial Number`.
-   Check the provider IDs as well. If a normalized serial repeats within any
-   selected inventory, skip every device in that group before matching,
-   creation, updates or cleanup, even if the adapter records look valid. Preserve ID
-   and MAC claims and log each source record separately with its name and ID.
+2. Compare `Mosyle_serial_number`, `Action1_SerialNumber`, `Chrome_Serial_Number`,
+   `Serial Number`, `Mosyle serial_number`, `Action1SerialNumber`, `Google Serial Number`,
+   their legacy aliases and `Inventory Serial Number`. Check both generations
+   of provider IDs. Conflicting values must block the write. If a normalized
+   serial repeats within any selected inventory, skip every device in that
+   group before matching, creation, updates or cleanup, even if the adapter
+   records look valid. Preserve ID and MAC claims and log each source record
+   separately with its name and ID.
    Recompute duplicates every run. Never block a device by its name.
    When a serial appears once per source, require every pair of sources to
    share a current MAC exclusive to that serial or have both provider IDs
@@ -137,6 +144,14 @@ is_deleted
    files directly in the configured log folder, using UTC last write time.
    Preserve current outputs, links, subfolders, unrelated files and sync
    history. Log cleanup failures as warnings and continue reconciliation.
+10. Stage prefixed attributes first. Only `-RemoveLegacyAttributes` with
+    `-Apply` can retire mapped old fields on verified endpoints. Require
+    stored prefixed ID and serial matches and a replacement for each old
+    provider key. Remove only the eight listed shared keys when all owners
+    are covered in an all-source run. Preserve generic `Serial Number`,
+    custom fields and secondary adapter attributes. Never accept deletion
+    markers from inventory. Preview removals by name and verify their
+    absence on readback. Keep `-LegacyAttributesOnly` for rollback.
 
 ## Secrets and agent access
 

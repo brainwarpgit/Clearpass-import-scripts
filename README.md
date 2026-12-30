@@ -17,9 +17,9 @@ before starting a full run.
 ```
 
 Confirm the displayed folder is your intended deployment and look for
-`AdapterPlanner=True`, `AdapterReport=True` and `LogRetention=True`.
-These checks confirm the loaded modules support adapter cleanup and log
-retention. This command exits before reading credentials, starting GAM,
+`AdapterPlanner=True`, `AdapterReport=True`, `LogRetention=True` and
+`ProviderAttributes=True`. These checks cover adapter cleanup, log retention
+and the provider-specific attribute migration. This command exits before reading credentials, starting GAM,
 contacting services or accessing logs or state files.
 
 Run from this directory in Windows PowerShell 5.1 under the account configured
@@ -69,19 +69,94 @@ names are `MOSYLE_EMAIL`, `MOSYLE_PASSWORD`, `MOSYLE_ACCESS_TOKEN`,
 `CLEARPASS_ACCESS_TOKEN`. Verify the target and credential set together when
 using an environment override.
 
-### Inventory and attribute rules
+### Attributes for ClearPass roles
 
-- Mosyle reads iOS and Mac inventory, retaining the 17 `Mosyle ` fields defined
+The combined sync writes each source's fields on the same primary endpoint.
+A confirmed co-managed device keeps both sets of fields. New writes omit
+the shared `Inventory ...` copies. The CSV still lists the contributing
+sources. The script does not create or change ClearPass dictionaries,
+authentication sources or role mappings.
+
+| Source | Serial to match | Provider ID | Provider state |
+| --- | --- | --- | --- |
+| Action1 | `Action1_SerialNumber` | `Action1_EndpointId` | `Action1_IsDeleted` |
+| Mosyle | `Mosyle_serial_number` | `Mosyle_deviceudid` | `Mosyle_is_deleted`, `Mosyle_status`, `Mosyle_ManagementStatus` |
+| ChromeOS | `Chrome_Serial_Number` | `Chrome_Device_ID` | `Chrome_Status` |
+
+For EAP-TLS, check the endpoint's `Known` status as well as the relevant
+source's serial and state. A serial can remain on a retired adapter or an
+inactive device. Provider fields reflect the last available inventory.
+A co-managed endpoint can remain Known through another active source.
+
+Each suffix keeps its original spelling and capitalization. Spaces become
+underscores. For example, `Google Device ID` becomes `Chrome_Device_ID` and
+`Mosyle osversion` becomes `Mosyle_osversion`. The other suffixes are listed
+below. See [Modules/Device.psm1](Modules/Device.psm1) for the full mapping.
+
+| Prefix | Additional suffixes |
+| --- | --- |
+| `Action1_` | `EndpointName`, `Hostname`, `Domain`, `Platform`, `OsName`, `OsVersion`, `OsBuild`, `Architecture`, `Manufacturer`, `Model`, `AgentVersion`, `AgentInstalled`, `Groups`, `Tags`, `AssetTag`, `DeviceType`, `WiFiMacAddress`, `EthernetMacAddress`, `MacAddresses` |
+| `Mosyle_` | `wifi_mac_address`, `ethernet_mac_address`, `asset_tag`, `tags`, `os`, `device_name`, `device_model`, `device_type`, `model_name`, `osversion`, `BuildVersion`, `is_supervised` |
+| `Chrome_` | `Model`, `OU`, `Asset_ID`, `Location`, `chromeOsType`, `OS_Version`, `Platform_Version`, `Firmware_Version`, `MAC`, `ethernetMacAddress`, `ethernetMacAddress0` |
+
+### Migrating existing endpoints
+
+1. Check the new keys in the ClearPass endpoint dictionary. Preview a known
+   serial and pilot the new fields with one write. Substitute an actual serial.
+
+   ```powershell
+   .\Sync-ClearPass.ps1 -Serial ABC123 -FullLog -ExportCsv
+   .\Sync-ClearPass.ps1 -Serial ABC123 -Apply -MaxPatches 1
+   ```
+
+2. Verify the prefixed values in ClearPass. Roll out the normal apply to
+   populate the remaining devices. Existing old fields are retained during
+   this step and may be stale. New endpoints get only the new names.
+   Update and test every role, lookup and report that used the old fields
+   before cleanup. Keep legacy jobs paused.
+3. Preview cleanup, inspect the `Remove <field>` entries in the CSV's
+   `Fields` column and pilot the removal on a migrated endpoint.
+
+   ```powershell
+   .\Sync-ClearPass.ps1 -RemoveLegacyAttributes -FullLog -ExportCsv
+   .\Sync-ClearPass.ps1 -RemoveLegacyAttributes -Serial ABC123 -Apply -MaxPatches 1
+   ```
+
+4. To clean the remaining migrated endpoints, add `-RemoveLegacyAttributes`
+   to your normal all-source apply with your chosen write cap. Each phase
+   can generate one PATCH per changed endpoint. An unchanged rerun writes
+   nothing. The switch can be dropped once cleanup is complete.
+
+Cleanup only retires mapped fields with a stored replacement and matching
+prefixed serial and ID from a previous run. Optional values such as a missing
+adapter can transfer from a verified old identity. An all-source run also
+removes the eight former shared copies when all stored owners are accounted
+for. These are `Inventory Serial Number`, `Inventory Source`, `Inventory Active`,
+`Inventory Device Name`, `Inventory Device Model`, `Inventory OS`,
+`Inventory OS Version` and `Inventory Asset Tag`. A source filter preserves
+these shared fields and unselected sources. Failures in inventory collection
+suspend attribute removal. Generic `Serial Number`, custom fields, secondary
+adapter attributes and skipped or disputed records are preserved.
+
+The sync uses the [ClearPass endpoint PATCH removal marker documented by HPE](https://arubanetworking.hpe.com/techdocs/ClearPass/CP_ReleaseNotes_6.x.x/Content/ReleaseNotes/Resolved/Resolved-6.9.2.htm)
+and checks that each removed key is absent on readback. A mismatch stops
+the run. All identity checks read both generations of names. For rollback,
+`-LegacyAttributesOnly` writes original provider names without shared copies
+and cannot be combined with `-RemoveLegacyAttributes`.
+
+### Inventory and matching rules
+
+- Mosyle reads iOS and Mac inventory, retaining the 17 input fields defined
   in [AGENTS.md](AGENTS.md). Pending or unenrolled status alone does not
   deactivate a device. The deletion flag must be explicit.
-- Action1 keeps the existing `Action1*` names. The default `-DataLevel Selective`
+- Action1 uses `Action1_` attributes. The default `-DataLevel Selective`
   reads details for eligible devices with no listed MAC. `Full` and `Expanded`
   fetch details for every eligible device in scope. `Core` reads only the list
   and disables deactivation. Optional `-InventoryReports` or
   `-InventoryReportId` supplies additional descriptive data. Report-only and
   detail-only addresses never supply a new endpoint's primary MAC.
 - GAM 7 queries provisioned, disabled and deprovisioned ChromeOS devices and
-  preserves the existing `Google ` attributes. Mac hardware identified by the
+  maps GAM fields to `Chrome_` attributes. Mac hardware identified by the
   Google model is logged as `Skipped` with reason `Mac hardware excluded from ChromeOS`
   for every Google status. Those records cannot supply a MAC, block a match
   as a duplicate, or trigger cleanup. Mosyle and Action1 can still manage
@@ -96,13 +171,6 @@ using an environment override.
   ClearPass cleanup. A manually disabled ClearPass endpoint stays disabled.
   Inactive records without a matching endpoint are skipped. Historical adapter
   addresses are diagnostic only. Incomplete identities still reserve MACs.
-- The common fields are `Inventory Serial Number`, `Inventory Source`,
-  `Inventory Device Name`, `Inventory Device Model`, `Inventory OS`,
-  `Inventory OS Version`, `Inventory Asset Tag` and `Inventory Active`. For
-  descriptive fields, the first available value wins in Mosyle, ChromeOS,
-  Action1 order. Provider attributes retain their independent values. Use
-  `-LegacyAttributesOnly` to omit the common fields if the dictionary is not
-  ready. Missing descriptive values do not erase stored attributes.
 - A unique serial match updates the existing ID even when its MAC changes
   or identified devices share an adapter. The primary MAC stays in place.
   Wi-Fi and Ethernet are inventory attributes. A unique uncontested MAC can

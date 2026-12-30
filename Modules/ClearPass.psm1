@@ -2,6 +2,18 @@
 foreach ($dependency in 'Device','Logging','Transport') {
     Import-Module (Join-Path $PSScriptRoot "$dependency.psm1") -Scope Local
 }
+$schema=Get-SyncAttributeSchema
+# Use the same MAC comparison for the original keys and their mapped names.
+$macFields=@{}
+foreach ($provider in $schema.Fields.Values) {
+    foreach ($key in $provider.Keys) {
+        if ($key -in 'Mosyle wifi_mac_address','Mosyle ethernet_mac_address','Google MAC','Google ethernetMacAddress',
+            'Google ethernetMacAddress0','Action1WiFiMacAddress','Action1EthernetMacAddress') {
+            $macFields[$key]=$true
+            $macFields[$provider[$key]]=$true
+        }
+    }
+}
 
 function Connect-SyncClearPass($Run,$Config) {
     $base=Get-SyncBaseUrl $Config.ClearPassBaseUrl
@@ -29,7 +41,7 @@ function ConvertFrom-ClearPassRow($Row) {
     }
     [pscustomobject]@{
         Id=[string]$Row.id; Status=[string]$Row.status; Mac=(ConvertTo-SyncMac $Row.mac_address)
-        RawMac=[string]$Row.mac_address; Attributes=$attrs
+        RawMac=[string]$Row.mac_address; Attributes=$attrs; Identity=(Get-SyncIdentity $attrs)
     }
 }
 
@@ -92,14 +104,26 @@ function Get-ClearPassDelta($Existing,$Wanted) {
         $new=([string]$Wanted[$name]).Trim()
         if (!$new -or $new -match '--For-Delete--' -or $new.Length -gt 1000) { throw 'Invalid proposed endpoint attribute.' }
         if ($old -ceq $new) { continue }
-        if ($name -eq 'Action1OsBuild' -and $new -match '^\d{4,6}$' -and $old.StartsWith("$new.")) {continue}
+        if ($name -in 'Action1OsBuild',$schema.Fields.Action1.Action1OsBuild -and $new -match '^\d{4,6}$' -and $old.StartsWith("$new.")) {continue}
         if ($new -in 'true','false' -and $old -eq $new) {continue}
-        if ($name -in 'Mosyle wifi_mac_address','Mosyle ethernet_mac_address','Google MAC','Google ethernetMacAddress','Google ethernetMacAddress0') {
+        if ($macFields[$name]) {
             if ((ConvertTo-SyncMac $new) -and (ConvertTo-SyncMac $new) -eq (ConvertTo-SyncMac $old)) {continue}
         }
         $delta[$name]=$new
     }
     return $delta
+}
+
+function Test-ProviderReadback($After,$Job) {
+    if ($After.Identity.ConflictingIds) { return $false }
+    foreach ($field in $schema.SerialFields) {
+        $actual=Get-SerialKey $After.Attributes[$field]
+        if ($actual -and $actual -ne $Job.Serial) { return $false }
+    }
+    foreach ($key in $Job.Remove) {
+        if ($After.Attributes.ContainsKey($key)) { return $false }
+    }
+    return ($After.Status -eq $Job.Goal -and !(Get-ClearPassDelta $After.Attributes $Job.Wanted).Count)
 }
 
 function Test-SameSnapshot($Old,$Fresh) {
@@ -121,11 +145,20 @@ function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
             $old=$endpoint.Attributes
         }
         $delta=Get-ClearPassDelta $old $job.Wanted
+        $keys=@($delta.Keys | Sort-Object)
+        # Only the planner's explicit allowlist can issue a ClearPass deletion
+        # marker. Values from collectors still pass normal delta validation.
+        foreach ($key in ($job.Remove | Sort-Object)) {
+            if (!$endpoint -or !$Run.RemoveLegacy -or !$old.ContainsKey($key) -or $job.Wanted.ContainsKey($key)) {
+                throw 'Invalid legacy attribute removal.'
+            }
+            $delta[$key]='--For-Delete--'
+            $keys+="Remove $key"
+        }
         $body=@{}
         if ($delta.Count) { $body.attributes=$delta }
         if ($job.Goal -ne $endpoint.Status) { $body.status=$job.Goal }
         $operation=if (!$endpoint) {'Create'} elseif ($job.Goal -eq 'Unknown' -and $body.status) {'MarkUnknown'} else {'Update'}
-        $keys=@($delta.Keys | Sort-Object)
         if ($body.status) { $keys+="status=$($job.Goal)" }
         $report=@{Run=$Run;Source=$job.Source;Serial=$job.Serial;Reason=$job.Reason;Endpoint=$endpoint;Mac=$job.Mac;DeviceName=$job.Name;Fields=($keys -join ', ')
             AdapterRole=$job.Role;PrimaryEndpointId=$job.PrimaryId}
@@ -180,6 +213,7 @@ function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
                 $after=Get-ClearPassRecord $Run $Connection $endpoint.Id
                 if ($after.RawMac -ne $endpoint.RawMac) {throw 'Endpoint MAC changed.'}
                 foreach ($k in $old.Keys) {
+                    if ($k -in $job.Remove) {continue}
                     if (!$after.Attributes.ContainsKey($k) -or (!$delta.ContainsKey($k) -and [string]$after.Attributes[$k] -cne [string]$old[$k])) {
                         throw 'An unrelated attribute changed during the write.'
                     }
@@ -189,12 +223,7 @@ function Invoke-ClearPassPlan($Run,$Connection,$Plan,$DelayMs) {
                 $after=ConvertFrom-ClearPassRow (Invoke-SyncRequest $Run $byMac GET $Connection.Headers)
                 if ($after.Mac -ne $job.Mac) {throw 'New endpoint MAC mismatch.'}
             }
-            # Also reject a serial introduced concurrently or by a server-side rule.
-            foreach ($field in 'Serial Number','Inventory Serial Number','Mosyle serial_number','Action1SerialNumber','Action1 Serial Number','Google Serial Number','GoogleSerialNumber') {
-                $actual=Get-SerialKey $after.Attributes[$field]
-                if ($actual -and $actual -ne $job.Serial) {throw 'Unexpected serial on readback.'}
-            }
-            if ($after.Status -ne $job.Goal -or (Get-ClearPassDelta $after.Attributes $job.Wanted).Count) {
+            if (!(Test-ProviderReadback $after $job)) {
                 throw 'ClearPass verification mismatch.'
             }
             $job.Verified=$after

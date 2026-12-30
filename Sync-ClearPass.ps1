@@ -5,6 +5,11 @@
 .DESCRIPTION
     Default is preview. Use -Apply for writes and -CreateMissing for creation.
     Only a complete, unfiltered all-source apply can record absence or deactivate.
+.PARAMETER RemoveLegacyAttributes
+    After migrating ClearPass roles, remove recognized old attribute names
+    where the prefixed replacements already exist. Preview without -Apply.
+.PARAMETER LegacyAttributesOnly
+    Use the original provider names for rollback. Cannot be used with cleanup.
 .PARAMETER LogRetentionDays
     Keep combined sync logs and CSV reports for 30 days by default. Preview
     reports the number of expired files. Use -Apply to remove them or 0 to
@@ -27,6 +32,7 @@ param(
     [switch]$ExportCsv,
     [switch]$CheckModules,
     [switch]$LegacyAttributesOnly,
+    [switch]$RemoveLegacyAttributes,
     [ValidateRange(1,100000)][int]$MaxPatches=10,
     [ValidateRange(0,365)][int]$MissingGraceDays=3,
     [ValidateRange(1,100)][int]$MaxInventoryDropPercent=20,
@@ -41,6 +47,9 @@ param(
     [ValidateRange(0,36500)][int]$LogRetentionDays=30
 )
 $ErrorActionPreference='Stop'
+if ($LegacyAttributesOnly -and $RemoveLegacyAttributes) {
+    throw 'Choose either -LegacyAttributesOnly or -RemoveLegacyAttributes.'
+}
 # A reused PowerShell session can keep modules from the previous deployment.
 # Reload dependencies before the modules that import them, including Transport.
 $loadedModules=[ordered]@{}
@@ -50,12 +59,15 @@ foreach ($module in 'Logging','Device','Transport','Mosyle','Action1','ChromeOS'
 $adapterPlanner=& $loadedModules.Inventory { Test-Path -LiteralPath 'Function:\Resolve-AdapterGroup' }
 $adapterReport=$loadedModules.Logging.ExportedFunctions['Add-SyncResult'].Parameters.ContainsKey('PrimaryEndpointId')
 $logRetention=$loadedModules.Logging.ExportedFunctions.ContainsKey('Invoke-SyncLogRetention')
-$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | LogRetention=$logRetention | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
+$providerAttributes=$loadedModules.Device.ExportedFunctions.ContainsKey('Get-SyncAttributeSchema') -and
+    (& $loadedModules.Inventory { Test-Path -LiteralPath 'Function:\Set-ProviderAttributes' }) -and
+    (& $loadedModules.ClearPass { Test-Path -LiteralPath 'Function:\Test-ProviderReadback' })
+$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | LogRetention=$logRetention | ProviderAttributes=$providerAttributes | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
 if ($CheckModules) {
     Write-Output $moduleSummary
     foreach ($loaded in $loadedModules.Values) { Write-Output "$($loaded.Name) | $($loaded.Path)" }
 }
-if (!$adapterPlanner -or !$adapterReport -or !$logRetention) {
+if (!$adapterPlanner -or !$adapterReport -or !$logRetention -or !$providerAttributes) {
     throw "Incompatible matching or reporting modules. Update the entire Modules folder beside this script. $moduleSummary"
 }
 if ($CheckModules) { return }
@@ -122,13 +134,14 @@ try {
         LogFile=(Join-Path $LogDirectory "ClearPassSync-$stamp.log");Clock=[Diagnostics.Stopwatch]::StartNew()
         Mode=$(if ($Apply) {'APPLY'} else {'PREVIEW'});Apply=[bool]$Apply;CreateMissing=[bool]$CreateMissing
         Outcome='FAILED';Warnings=0;Serial=$filter;FullLog=[bool]$FullLog;MaxPatches=$MaxPatches;Writes=0;Limited=$false
-        LegacyOnly=[bool]$LegacyAttributesOnly;GraceDays=$MissingGraceDays;Now=[datetime]::UtcNow
+        LegacyOnly=[bool]$LegacyAttributesOnly;RemoveLegacy=[bool]$RemoveLegacyAttributes;GraceDays=$MissingGraceDays;Now=[datetime]::UtcNow
         Failed=@();Results=[Collections.Generic.List[object]]::new();EndpointCount=0;Action1Delay=$Action1RequestDelayMs
         AllSources=$false;AllowDeactivation=$false;AllowAbsence=$false;CanCreate=$false
     }
     Write-SyncLog $run "$($run.Mode) | Sources=$($requested -join ',') | Serial=$filter | MaxPatches=$MaxPatches | CreateMissing=$CreateMissing"
     Write-SyncLog $run "Run log $($run.LogFile)"
     Write-SyncLog $run $moduleSummary
+    Write-SyncLog $run "LegacyAttributesOnly=$LegacyAttributesOnly | RemoveLegacyAttributes=$RemoveLegacyAttributes"
     Invoke-SyncLogRetention $run $LogRetentionDays
     $stage='loading settings'
     $config=Read-SyncSettings
@@ -181,8 +194,9 @@ try {
     $connection=Connect-SyncClearPass $run $config
     $stage='shared ClearPass inventory'
     $endpoints=Get-ClearPassInventory $run $connection
+    $serialFields=(Get-SyncAttributeSchema).SerialFields
     foreach ($ep in $endpoints) {
-        foreach ($field in 'Serial Number','Inventory Serial Number','Mosyle serial_number','Action1SerialNumber','Google Serial Number') {
+        foreach ($field in $serialFields) {
             if (Get-SerialKey $ep.Attributes[$field]) { $run.CanCreate=$true; break }
         }
         if ($run.CanCreate) { break }
