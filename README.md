@@ -19,8 +19,8 @@ before starting a full run.
 
 Confirm the displayed folder is your intended deployment and look for
 `AdapterPlanner=True`, `AdapterReport=True`, `LogRetention=True`,
-`ProviderAttributes=True` and `CrowdStrike=True`. These checks cover adapter
-cleanup, log retention, provider attributes and CrowdStrike support. This
+`ProviderAttributes=True`, `CrowdStrike=True` and `InitialImport=True`. These
+checks confirm the loaded modules support the script's features. This
 command exits before reading credentials, starting GAM, contacting services
 or accessing logs or state files.
 
@@ -44,6 +44,39 @@ Pause legacy writers before a live apply. These commands change ClearPass.
 .\Sync-ClearPass.ps1 -Apply -Serial ABC123 -MaxPatches 1
 .\Sync-ClearPass.ps1 -Apply -CreateMissing -MaxPatches 10 -ExportCsv
 ```
+
+### Initial import after clearing ClearPass
+
+By default, an empty endpoint list stops the run. If endpoints exist but
+none has a usable inventory serial, the sync suspends creation and can
+still update verified MAC matches. This protects against creating duplicates
+when the API account cannot see the full repository.
+
+For an intentional rebuild, confirm the target server and API visibility.
+Use `-AllowInitialImport` together with `-CreateMissing` for this run only.
+Start with the full preview and check the `WouldCreate` and `WouldUpdate` rows.
+
+```powershell
+.\Sync-ClearPass.ps1 -CreateMissing -AllowInitialImport -FullLog -ExportCsv
+```
+
+The log warns `Initial import enabled` when the scan finds no usable serials
+and the override takes effect. Failed or incomplete ClearPass scans still stop
+the run. Creation still requires a valid owner serial, an uncontested MAC
+and a fresh MAC lookup returning HTTP 404. CrowdStrike can supplement an
+owner's creation in the same request and cannot create a device by itself.
+
+To test one proposed creation, replace `ABC123` with a reviewed serial from
+the preview. This command **writes to ClearPass** and verifies the result.
+
+```powershell
+.\Sync-ClearPass.ps1 -Serial ABC123 -Apply -CreateMissing -AllowInitialImport -MaxPatches 1 -FullLog -ExportCsv
+```
+
+After a `VerifiedCreate` or `VerifiedUpdate`, run the next full preview with
+`.\Sync-ClearPass.ps1 -CreateMissing -FullLog -ExportCsv`. If the new serial
+is still invisible, check the API account's access to endpoint attributes
+before proceeding. Keep `-AllowInitialImport` out of scheduled jobs.
 
 ### Configuration
 
@@ -271,8 +304,10 @@ and cannot be combined with `-RemoveLegacyAttributes`.
   or identified devices share an adapter. The primary MAC stays in place.
   Wi-Fi and Ethernet are inventory attributes. A unique uncontested MAC can
   supply a missing serial on an existing endpoint. New devices need a valid
-  source MAC, visible ClearPass serial attributes, and a confirmed MAC lookup
-  404. One primary endpoint is created. Shared MACs cannot establish a new
+  source MAC and a confirmed MAC lookup 404. The sync also requires a visible
+  ClearPass inventory serial unless you explicitly enable an
+  [initial import](#initial-import-after-clearing-clearpass).
+  One primary endpoint is created. Shared MACs cannot establish a new
   identity. Incomplete identities and contradictory serials still block changes.
 - A verified active owner keeps a device Known. If all owners explicitly
   report inactivity, the full sync can mark the endpoint Unknown immediately.

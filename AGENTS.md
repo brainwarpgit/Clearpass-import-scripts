@@ -27,6 +27,12 @@ sequence from the combined sync.
 - Default to preview. Only `-Apply` permits writes, and new endpoints also need
   `-CreateMissing`. Respect the global write cap. Partial runs must be visible
   in the log and return a failure to the calling scheduler.
+- Normally reject an empty ClearPass scan and suspend creation if no usable
+  inventory serial is visible. For a deliberate rebuild, `-AllowInitialImport`
+  requires `-CreateMissing` and permits a successful empty or serial-less scan
+  for that invocation only. Log when the override takes effect. Preserve scan
+  validation, inventory ownership, serial and MAC conflict checks, fresh MAC
+  lookup 404, write limits and readback. Never enable it in scheduled commands.
 - Reload repository modules in dependency order on each invocation. Keep
   `-CheckModules` offline and independent of credentials, GAM, logs and state.
   Preserve the loaded module path and review reason totals in run logs.

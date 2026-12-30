@@ -9,6 +9,10 @@
     Defaults to Mosyle, Action1, ChromeOS and, once configured, CrowdStrike.
     CrowdStrike supplies attributes only. Selecting it alone limits updates
     to existing Known endpoints with a verified stored inventory identity.
+.PARAMETER AllowInitialImport
+    Use with -CreateMissing for a deliberate rebuild when a successful
+    ClearPass scan returns zero endpoints or no usable inventory serials.
+    All identity and MAC checks still apply. Omit from scheduled runs.
 .PARAMETER RemoveLegacyAttributes
     After migrating ClearPass roles, remove recognized old attribute names
     where the prefixed replacements already exist. Preview without -Apply.
@@ -20,6 +24,9 @@
     disable retention cleanup.
 .EXAMPLE
     .\Sync-ClearPass.ps1 -FullLog -ExportCsv
+.EXAMPLE
+    .\Sync-ClearPass.ps1 -CreateMissing -AllowInitialImport -FullLog -ExportCsv
+    Preview an initial import after intentionally clearing ClearPass.
 .EXAMPLE
     .\Sync-ClearPass.ps1 -Source Mosyle,Action1 -Serial ABC123
 .EXAMPLE
@@ -34,6 +41,7 @@ param(
     [string]$Serial,
     [switch]$Apply,
     [switch]$CreateMissing,
+    [switch]$AllowInitialImport,
     [switch]$FullLog,
     [switch]$ExportCsv,
     [switch]$CheckModules,
@@ -72,15 +80,20 @@ $falconSupport=$loadedModules.CrowdStrike.ExportedFunctions.ContainsKey('Get-Cro
     $providerAttributes -and (Get-SyncAttributeSchema).CrowdStrikeFields.Count -eq 19 -and
     (& $loadedModules.Inventory { 'CrowdStrike' -notin $sourceOrder -and (Test-Path -LiteralPath 'Function:\Add-CrowdStrikeSupplement') }) -and
     (& $loadedModules.ClearPass { Test-Path -LiteralPath 'Function:\Test-CrowdStrikeTarget' })
-$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | LogRetention=$logRetention | ProviderAttributes=$providerAttributes | CrowdStrike=$falconSupport | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
+$initialImportSupport=$loadedModules.ClearPass.ExportedFunctions.ContainsKey('Get-ClearPassInventory') -and
+    $loadedModules.ClearPass.ExportedFunctions['Get-ClearPassInventory'].Parameters.ContainsKey('AllowEmpty')
+$moduleSummary="Modules reloaded | PowerShell=$($PSVersionTable.PSVersion) | AdapterPlanner=$adapterPlanner | AdapterReport=$adapterReport | LogRetention=$logRetention | ProviderAttributes=$providerAttributes | CrowdStrike=$falconSupport | InitialImport=$initialImportSupport | Directory=$(Split-Path -Parent $loadedModules.Inventory.Path)"
 if ($CheckModules) {
     Write-Output $moduleSummary
     foreach ($loaded in $loadedModules.Values) { Write-Output "$($loaded.Name) | $($loaded.Path)" }
 }
-if (!$adapterPlanner -or !$adapterReport -or !$logRetention -or !$providerAttributes -or !$falconSupport) {
+if (!$adapterPlanner -or !$adapterReport -or !$logRetention -or !$providerAttributes -or !$falconSupport -or !$initialImportSupport) {
     throw "Incompatible matching or reporting modules. Update the entire Modules folder beside this script. $moduleSummary"
 }
 if ($CheckModules) { return }
+if ($AllowInitialImport -and !$CreateMissing) {
+    throw '-AllowInitialImport requires -CreateMissing.'
+}
 
 function Read-SyncSettings {
     $path=Join-Path $PSScriptRoot 'secrets.psd1'
@@ -156,7 +169,7 @@ try {
     $falconConfigured=[bool]($config.CrowdStrikeClientId -or $config.CrowdStrikeClientSecret)
     if ($falconConfigured -and !$PSBoundParameters.ContainsKey('Source')) { $requested+='CrowdStrike' }
     $run.SupplementOnly=($requested.Count -eq 1 -and $requested[0] -eq 'CrowdStrike')
-    Write-SyncLog $run "$($run.Mode) | Sources=$($requested -join ',') | Serial=$filter | MaxPatches=$MaxPatches | CreateMissing=$CreateMissing"
+    Write-SyncLog $run "$($run.Mode) | Sources=$($requested -join ',') | Serial=$filter | MaxPatches=$MaxPatches | CreateMissing=$CreateMissing | AllowInitialImport=$AllowInitialImport"
     Write-SyncLog $run "Run log $($run.LogFile)"
     Write-SyncLog $run $moduleSummary
     Write-SyncLog $run "LegacyAttributesOnly=$LegacyAttributesOnly | RemoveLegacyAttributes=$RemoveLegacyAttributes"
@@ -211,7 +224,7 @@ try {
     $stage='ClearPass authentication'
     $connection=Connect-SyncClearPass $run $config
     $stage='shared ClearPass inventory'
-    $endpoints=Get-ClearPassInventory $run $connection
+    $endpoints=Get-ClearPassInventory $run $connection -AllowEmpty:$AllowInitialImport
     $serialFields=(Get-SyncAttributeSchema).SerialFields
     foreach ($ep in $endpoints) {
         foreach ($field in $serialFields) {
@@ -219,7 +232,14 @@ try {
         }
         if ($run.CanCreate) { break }
     }
-    if (!$run.CanCreate) { Write-SyncLog $run 'No usable ClearPass serial attributes visible. Creation suspended.' WARN }
+    if (!$run.CanCreate) {
+        if ($AllowInitialImport) {
+            $run.CanCreate=$true
+            Write-SyncLog $run 'Initial import enabled. No usable ClearPass serial attributes visible. Each new endpoint still requires a verified MAC lookup 404.' WARN
+        } else {
+            Write-SyncLog $run 'No usable ClearPass serial attributes visible. Creation suspended.' WARN
+        }
+    }
     $stage='identity checks and planning'
     $plan=New-SyncPlan $run $collected $endpoints $history $config
     Write-SyncLog $run "Decisions=$($plan.Count) | Allow inactive changes=$($run.AllowDeactivation) | Allow absence=$($run.AllowAbsence)"

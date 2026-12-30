@@ -120,6 +120,7 @@ function global:Invoke-WebRequest {
         '^POST /api/oauth$' { $result=@{access_token='cp-token'} }
         '^GET /api/endpoint$' {
             if ($lab.InvalidCP) { $result=@{error='failure'} }
+            elseif ($lab.TruncatedCP) { $result=@{items=@();total=1} }
             elseif ($lab.Paged -and $Uri.Query -match 'offset=0&') {
                 $result=@{items=@($lab.cp['1'],$lab.cp['2']);_links=@{next=@{href='next'}};total=4}
             } elseif ($lab.Paged) {
@@ -137,6 +138,7 @@ function global:Invoke-WebRequest {
         '^GET /api/endpoint/mac-address/(.*)$' {
             $address=[Uri]::UnescapeDataString($Matches[1])
             $result=$lab.cp.Values | Where-Object { $_.mac_address -eq $address }
+            if ($lab.OccupiedMac) { $result=New-TestEndpoint 88 $address 'OTHER' Known }
             if (!$result) {
                 $exception=New-Object Exception 'Mock lookup'
                 $code=if ($lab.DenyLookup) {403} else {404}
@@ -145,8 +147,10 @@ function global:Invoke-WebRequest {
             }
         }
         '^POST /api/endpoint$' {
-            $result=@{id=99;status=$payload.status;mac_address=$payload.mac_address;attributes=@{}}
-            $lab.cp['99']=$result
+            $id=99
+            while ($lab.cp.ContainsKey([string]$id)) { $id++ }
+            $result=@{id=$id;status=$payload.status;mac_address=$payload.mac_address;attributes=@{}}
+            $lab.cp[[string]$id]=$result
         }
         '^PATCH /api/endpoint/([0-9]+)$' {
             $result=$lab.cp[$Matches[1]]
@@ -195,11 +199,11 @@ try {
     }
     Reset-Lab
     $moduleCheck=@(& $subject -CheckModules -LogDirectory $logs -StateDirectory $stateDir)
-    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True .+LogRetention=True .+ProviderAttributes=True .+CrowdStrike=True' -and $moduleCheck -match 'CrowdStrike\.psm1$' -and
+    Assert-Test ($moduleCheck[0] -match 'AdapterPlanner=True .+AdapterReport=True .+LogRetention=True .+ProviderAttributes=True .+CrowdStrike=True .+InitialImport=True' -and $moduleCheck -match 'CrowdStrike\.psm1$' -and
         !$SyncLab.calls.Count -and !(Test-Path $logs) -and !(Test-Path $stateDir)) 'Module checks must finish before settings, logging and network access'
     # Replace the files after a successful import. A cached module would mask the
     # incompatible deployment, and a second cached import would hide the repair.
-    foreach ($component in 'Inventory','Logging','CrowdStrike') {
+    foreach ($component in 'Inventory','Logging','CrowdStrike','ClearPass') {
         $path=Join-Path $tmp "Modules/$component.psm1"
         $stub=if ($component -eq 'Inventory') { 'function New-SyncPlan {}' } else { 'function Add-SyncResult($Run) {}' }
         Set-Content -LiteralPath $path -Value $stub -Encoding UTF8
@@ -760,6 +764,68 @@ try {
     Invoke-Lab @{Source='CrowdStrike'} 'Failed during collecting CrowdStrike'
     Assert-Test (!$SyncLab.calls.Count) 'Explicit Falcon selection requires its own credentials'
     [IO.File]::WriteAllText($testSettings,$fullSettings)
+    Reset-Lab
+    $SyncLab.cp.Clear()
+    Invoke-Lab @{Apply=$true;AllowInitialImport=$true} 'requires -CreateMissing'
+    Assert-Test (!$SyncLab.calls.Count) 'The initial import switch alone must fail before collection'
+    Invoke-Lab @{Apply=$true;CreateMissing=$true} 'Failed during shared ClearPass inventory'
+    Assert-Test (!$SyncLab.writes.Count) 'Empty inventory must still fail by default'
+    Invoke-Lab @{AllowInitialImport=$true;CreateMissing=$true;ExportCsv=$true}
+    Assert-Test (!$SyncLab.writes.Count -and !(Get-ChildItem $stateDir -Filter '*.xml') -and
+        $TestOutput -match 'AllowInitialImport=True' -and $TestOutput -match 'Initial import enabled' -and
+        $TestOutput -match 'WouldCreate=3' -and $TestOutput -notmatch 'Creation suspended' -and
+        @($SyncLab.calls -match '^GET /api/endpoint/mac-address/').Count -eq 3) 'Empty preview should check each owner MAC without writing'
+    Invoke-Lab @{AllowInitialImport=$true;CreateMissing=$true;Apply=$true;MaxPatches=1} 'Partial sync'
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $TestOutput -match 'VerifiedCreate=1' -and
+        $TestOutput -match 'Limit=2' -and $SyncLab.cp['99'].status -eq 'Known') 'Initial import must obey the write cap and verify creation'
+    Invoke-Lab @{CreateMissing=$true}
+    Assert-Test ($TestOutput -match 'Unchanged=1' -and $TestOutput -match 'WouldCreate=2' -and
+        $TestOutput -notmatch 'Initial import enabled') 'The first verified serial should allow a normal subsequent preview'
+    Reset-Lab
+    $SyncLab.cp.Clear()
+    Invoke-Lab @{AllowInitialImport=$true;CreateMissing=$true;Apply=$true}
+    Assert-Test ($SyncLab.cp.Count -eq 3 -and $TestOutput -match 'VerifiedCreate=3' -and
+        @($SyncLab.calls -match '^POST /api/endpoint$').Count -eq 3 -and !($SyncLab.calls -match '^PATCH ')) 'Each owner device needs one verified POST'
+    Invoke-Lab @{CreateMissing=$true;Apply=$true}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Unchanged=3') 'A normal sync after a full rebuild must not repeat writes'
+    Reset-Lab
+    foreach ($record in $SyncLab.cp.Values) { $record.attributes.Remove('Serial Number') }
+    $SyncLab.cp.Remove('2')
+    Invoke-Lab @{CreateMissing=$true;Apply=$true;Serial='B200'}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'Cannot verify serial visibility') 'Serial-less inventories still suspend normal creation'
+    Invoke-Lab @{AllowInitialImport=$true;CreateMissing=$true}
+    Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'WouldUpdate=2' -and
+        $TestOutput -match 'WouldCreate=1' -and $TestOutput -match 'Unique MAC without serial') 'Reuse existing MAC matches during the rebuild'
+    Invoke-Lab @{AllowInitialImport=$true;CreateMissing=$true;Apply=$true;Serial='B200'}
+    Assert-Test ($SyncLab.writes.Count -eq 1 -and $TestOutput -match 'VerifiedCreate=1' -and
+        $SyncLab.cp['99'].attributes.Action1_SerialNumber -eq 'B200' -and $SyncLab.cp['99'].attributes.CrowdStrike_Device_ID -eq 'falcon-b') 'Include Falcon in the verified owner creation'
+    Write-Host 'PASS empty and serial-less initial imports, MAC reuse, preview, owner enrichment and write limit'
+    foreach ($failure in 'InvalidCP','TruncatedCP','DenyLookup','OccupiedMac','BadWrite') {
+        Reset-Lab
+        $SyncLab.cp.Clear()
+        $SyncLab[$failure]=$true
+        $expectedFailure=switch ($failure) {
+            'OccupiedMac' { '' }
+            'InvalidCP' { 'Failed during shared ClearPass inventory' }
+            'TruncatedCP' { 'Failed during shared ClearPass inventory' }
+            default { 'Failed during ClearPass execution' }
+        }
+        Invoke-Lab @{AllowInitialImport=$true;CreateMissing=$true;Apply=$true} $expectedFailure
+        Assert-Test ($SyncLab.writes.Count -eq [int]($failure -eq 'BadWrite') -and
+            ($failure -ne 'OccupiedMac' -or $TestOutput -match 'MAC appeared during scan')) "Unsafe initial import for $failure"
+    }
+    Reset-Lab
+    $SyncLab.cp.Clear()
+    $SyncLab.action+=[pscustomobject]@{id='copy';name='Copy';serial='B200';mac_addresses=@('00:11:22:33:44:77')}
+    $SyncLab.ios[0].Remove('ethernet_mac_address')
+    $SyncLab.google[0].macAddress='001122334401'
+    $SyncLab.google+=[pscustomobject]@{deviceId='retired';serialNumber='OLD';status='DEPROVISIONED';macAddress='001122334488'}
+    Invoke-Lab @{AllowInitialImport=$true;CreateMissing=$true;Apply=$true}
+    Assert-Test (!$SyncLab.writes.Count -and !($SyncLab.calls -match 'endpoint/mac-address/') -and
+        $TestOutput -match 'Duplicate serial in Action1' -and $TestOutput -match 'No serial match or uncontested adapter' -and
+        $TestOutput -match 'Inactive without an existing endpoint') 'Duplicate, shared, inactive and Falcon-only records cannot create endpoints'
+    Write-Host 'PASS initial import still enforces scan integrity, fresh MAC lookup, readback and owner eligibility'
+    Reset-Lab
     Invoke-Lab @{CreateMissing=$true;ExportCsv=$true}
     Assert-Test (!$SyncLab.writes.Count -and $TestOutput -match 'CrowdStrike inventory=2' -and
         $TestOutput -match 'CrowdStrike_Serial_Number=2/2' -and $TestOutput -match 'CrowdStrike_Safe_Mode=1/2' -and

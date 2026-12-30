@@ -57,7 +57,7 @@ function Get-ClearPassRecord($Run,$Connection,$Id) {
     return $record
 }
 
-function Get-ClearPassInventory($Run,$Connection) {
+function Get-ClearPassInventory($Run,$Connection,[switch]$AllowEmpty) {
     $data=[Collections.Generic.List[object]]::new()
     $seen=@{}
     $offset=0
@@ -93,10 +93,11 @@ function Get-ClearPassInventory($Run,$Connection) {
         $offset=$data.Count
         if ($offset -gt 2000000) {throw 'ClearPass scan limit exceeded.'}
         if ($expected -and $expected -eq $offset -and !$next) {break}
-        if ($offset % 2000 -eq 0) {Write-SyncLog $Run "ClearPass endpoints read=$offset"}
+        if ($offset -and $offset % 2000 -eq 0) {Write-SyncLog $Run "ClearPass endpoints read=$offset"}
     } while ($next -or $items.Count -ge $limit)
     if ($expected -and $expected -ne $offset) {throw 'Incomplete ClearPass inventory.'}
-    if (!$data.Count) {throw 'Empty ClearPass inventory. Verify API visibility.'}
+    # Initial imports may accept a valid empty list only after all page checks.
+    if (!$data.Count -and !$AllowEmpty) {throw 'Empty ClearPass inventory. Verify API visibility.'}
     $Run.EndpointCount=$data.Count
     Write-SyncLog $Run "Completed shared ClearPass scan. Endpoints=$($data.Count)"
     return ,$data.ToArray()
